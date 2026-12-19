@@ -52,7 +52,7 @@ public static class CiaValidator
         fs.Seek(0x20, SeekOrigin.Begin);
         fs.Read(contentIdx, 0, 0x2000);
         sw.WriteLine($"\n--- Content Index Bitmap ---");
-        sw.WriteLine($"Byte 0: 0x{contentIdx[0]:X2} (expected 0x80 for index 0)");
+        sw.WriteLine($"Byte 0: 0x{contentIdx[0]:X2} (MSB-first: 0x80 = content 0 only, 0xC0 = contents 0 and 1)");
 
         // Calculate section offsets (64-byte alignment)
         long Align64(long v) => (v + 0x3F) & ~0x3F;
@@ -123,6 +123,7 @@ public static class CiaValidator
 
         // Read Content Chunk Records
         int chunkOffset = infoOffset + 64 * 0x24;
+        long contentCursor = 0; // each content starts 64-byte aligned after the previous one
         for (int i = 0; i < tmdContentCount; i++)
         {
             uint cid = ReadBE32(tmd, chunkOffset + i * 0x30);
@@ -139,11 +140,24 @@ public static class CiaValidator
             sw.WriteLine($"Size:        0x{csize:X}");
             sw.WriteLine($"Hash:        {BitConverter.ToString(chash).Replace("-", "")}");
 
-            // Verify content hash
-            fs.Seek(contentOff, SeekOrigin.Begin);
-            byte[] contentData = new byte[csize];
-            fs.Read(contentData, 0, (int)csize);
-            byte[] computedHash = SHA256.HashData(contentData);
+            // Verify content hash (streamed: content files exceed 2 GB)
+            long thisOffset = contentOff + contentCursor;
+            fs.Seek(thisOffset, SeekOrigin.Begin);
+            byte[] computedHash;
+            using (var sha = SHA256.Create())
+            {
+                byte[] buf = new byte[0x400000];
+                long left = (long)csize;
+                while (left > 0)
+                {
+                    int read = fs.Read(buf, 0, (int)Math.Min((long)buf.Length, left));
+                    if (read <= 0) break;
+                    sha.TransformBlock(buf, 0, read, buf, 0);
+                    left -= read;
+                }
+                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                computedHash = sha.Hash;
+            }
             bool hashMatch = CompareBytes(chash, computedHash);
             sw.WriteLine($"Hash Match:   {hashMatch}");
             if (!hashMatch)
@@ -151,11 +165,17 @@ public static class CiaValidator
             else
                 sw.WriteLine($"[OK] Content hash verified.");
 
-            // Read NCCH header from content
-            if (contentData.Length >= 0x200)
+            // Read NCCH header from content (first 0x200 bytes only; content is >2 GB)
+            if (csize >= 0x200)
             {
-                DumpNcchHeader(contentData, sw);
+                // Header + extended header (0x600 bytes) is enough to verify ExheaderHash too.
+                int dumpLen = (int)Math.Min(csize, 0x600);
+                byte[] ncchHead = new byte[dumpLen];
+                fs.Seek(thisOffset, SeekOrigin.Begin);
+                fs.ReadExactly(ncchHead, 0, dumpLen);
+                DumpNcchHeader(ncchHead, sw);
             }
+            contentCursor = ((contentCursor + (long)csize) + 0x3F) & ~0x3FL;
         }
 
         sw.WriteLine("\n=== End of Dump ===");
@@ -203,7 +223,7 @@ public static class CiaValidator
         sw.WriteLine($"Format Ver:   0x{fmtVersion:X4}");
         sw.WriteLine($"Program ID:   0x{programId:X016}");
         sw.WriteLine($"Product Code: {Encoding.ASCII.GetString(productCode).TrimEnd('\0')}");
-        sw.WriteLine($"ExH Size:     0x{exhSize:X} media units = 0x{exhSize * 0x200:X} bytes");
+        sw.WriteLine($"ExH Size:     0x{exhSize:X} bytes");
         sw.WriteLine($"Flags[3]:     0x{flags[3]:X2} (Crypto: 0=<7.x)");
         sw.WriteLine($"Flags[4]:     0x{flags[4]:X2} (Platform: 1=CTR)");
         sw.WriteLine($"Flags[5]:     0x{flags[5]:X2} (Type: 3=Data|Exec)");
@@ -215,9 +235,9 @@ public static class CiaValidator
         sw.WriteLine($"ExeFS:        0x{exefsOfs:X} + 0x{exefsSize:X}");
         sw.WriteLine($"RomFS:        0x{romfsOfs:X} + 0x{romfsSize:X}");
 
-        // Verify ExheaderHash
-        long exhDataSize = exhSize * 0x200L;
-        if (ncch.Length >= 0x200 + exhDataSize)
+        // Verify ExheaderHash (ExheaderSize is stored in bytes, normally 0x400)
+        long exhDataSize = exhSize == 0 ? 0 : (exhSize <= 0x1000 ? exhSize : exhSize * 0x200L);
+        if (exhDataSize > 0 && ncch.Length >= 0x200 + exhDataSize)
         {
             byte[] exheaderData = new byte[exhDataSize];
             Array.Copy(ncch, 0x200, exheaderData, 0, exhDataSize);

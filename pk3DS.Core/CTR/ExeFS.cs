@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -11,12 +12,18 @@ namespace pk3DS.Core.CTR
         public byte[] Data;
         public byte[] SuperBlockHash;
 
+        private const int SuperBlockSize = 0x200;
+        private const int SectionAlign = 0x200;
+        private const int MaxSections = 8;
+
+        // Default section order used when no template header is available.
+        private static readonly string[] DefaultSectionOrder = { ".code", "banner", "icon", "logo" };
+
         public ExeFS(string path)
         {
             if (Directory.Exists(path))
             {
-                var files = new DirectoryInfo(path).GetFiles().Select(f => f.FullName).ToArray();
-                SetData(files);
+                SetData(path, Directory.GetFiles(path));
             }
             else if (File.Exists(path))
             {
@@ -26,7 +33,7 @@ namespace pk3DS.Core.CTR
             {
                 throw new FileNotFoundException("File not found.", path);
             }
-            int sbLen = Math.Min(Data.Length, 0x200);
+            int sbLen = Math.Min(Data.Length, SuperBlockSize);
             SuperBlockHash = SHA256.HashData(Data.AsSpan(0, sbLen));
         }
 
@@ -46,13 +53,8 @@ namespace pk3DS.Core.CTR
                         int fileOffset = 0x200 + BitConverter.ToInt32(data, 0x8 + (0x10 * i));
                         int fileSize = BitConverter.ToInt32(data, 0xC + (0x10 * i));
                         byte[] fileBytes = data.Skip(fileOffset).Take(fileSize).ToArray();
-                        // Index 0 is .code section; BLZ-decompress it (matching 3dstool behavior)
-                        if (i == 0)
-                        {
-                            byte[] decompressed = BLZCoder.Decompress(fileBytes);
-                            if (decompressed != null)
-                                fileBytes = decompressed;
-                        }
+                        // Store the section bytes as-is (matching 3dstool -xtf; the code section is
+                        // already stored compressed in the original ExeFS and is packed back unchanged).
                         File.WriteAllBytes(outPath + Path.DirectorySeparatorChar + fileName + ".bin", fileBytes);
                     }
                 }
@@ -61,54 +63,15 @@ namespace pk3DS.Core.CTR
             catch { return false; }
         }
 
-        private static bool IsCodeFile(string path)
-        {
-            string name = Path.GetFileNameWithoutExtension(path);
-            return name == ".code" || name == "code";
-        }
-
         public static bool PackExeFS(string[] files, string outFile)
         {
-            // Exclude code.bin — matches HackingToolkit v9 behavior (only banner + icon in ExeFS)
-            files = files.Where(f => !IsCodeFile(f)).ToArray();
-            if (files.Length > 10) { Console.WriteLine("Cannot package more than 10 files to exefs."); return false; }
-
             try
             {
-
-                byte[][] fileData = new byte[files.Length][];
-                for (int i = 0; i < files.Length; i++)
-                    fileData[i] = File.ReadAllBytes(files[i]);
-
-                // Build header
-                byte[] headerData = new byte[0x200];
-                uint offset = 0;
-                SHA256 sha = SHA256.Create();
-
-                for (int i = 0; i < files.Length; i++)
-                {
-                    string fileName = Path.GetFileNameWithoutExtension(files[i]);
-                    byte[] nameData = Encoding.ASCII.GetBytes(fileName); Array.Resize(ref nameData, 0x8);
-                    Array.Copy(nameData, 0, headerData, i * 0x10, 0x8);
-
-                    uint size = (uint)fileData[i].Length;
-                    Array.Copy(BitConverter.GetBytes(offset), 0, headerData, 0x8 + (i * 0x10), 0x4);
-                    Array.Copy(BitConverter.GetBytes(size), 0, headerData, 0xC + (i * 0x10), 0x4);
-                    offset += 0x200 - (size % 0x200) + size;
-
-                    byte[] hash = sha.ComputeHash(fileData[i]);
-                    Array.Copy(hash, 0, headerData, 0x200 - (0x20 * (i + 1)), 0x20);
-                }
-
-                using MemoryStream newFile = new MemoryStream();
-                new MemoryStream(headerData).CopyTo(newFile);
-                for (int i = 0; i < files.Length; i++)
-                {
-                    newFile.Write(fileData[i], 0, fileData[i].Length);
-                    new MemoryStream(new byte[0x200 - (newFile.Length % 0x200)]).CopyTo(newFile);
-                }
-
-                File.WriteAllBytes(outFile, newFile.ToArray());
+                if (files == null || files.Length == 0)
+                    return false;
+                string dir = Path.GetDirectoryName(Path.GetFullPath(files[0]));
+                byte[] exefs = Build(dir, files);
+                File.WriteAllBytes(outFile, exefs);
                 return true;
             }
             catch { return false; }
@@ -116,42 +79,152 @@ namespace pk3DS.Core.CTR
 
         public void SetData(string[] files)
         {
-            // Exclude code.bin — matches HackingToolkit v9 behavior (only banner + icon in ExeFS)
-            files = files.Where(f => !IsCodeFile(f)).ToArray();
+            string dir = files.Length > 0 ? Path.GetDirectoryName(Path.GetFullPath(files[0])) : null;
+            SetData(dir, files);
+        }
 
-            byte[][] fileData = new byte[files.Length][];
-            for (int i = 0; i < files.Length; i++)
-                fileData[i] = File.ReadAllBytes(files[i]);
+        private void SetData(string dir, string[] files)
+        {
+            Data = Build(dir, files);
+        }
 
-            // Build header
-            byte[] headerData = new byte[0x200];
-            uint offset = 0;
-            SHA256 sha = SHA256.Create();
+        private static byte[] Build(string dir, string[] files)
+        {
+            byte[] template = TryLoadTemplateHeader(dir ?? (files.Length > 0 ? Path.GetDirectoryName(Path.GetFullPath(files[0])) : null));
+            List<Section> sections = ResolveSections(files, template);
 
-            for (int i = 0; i < files.Length; i++)
+            byte[] header = new byte[SuperBlockSize];
+            int pos = SuperBlockSize;
+            for (int i = 0; i < sections.Count; i++)
             {
-                string fileName = Path.GetFileNameWithoutExtension(files[i]);
-                byte[] nameData = Encoding.ASCII.GetBytes(fileName); Array.Resize(ref nameData, 0x8);
-                Array.Copy(nameData, 0, headerData, i * 0x10, 0x8);
+                Section s = sections[i];
+                byte[] nameBytes = Encoding.ASCII.GetBytes(s.Name);
+                if (nameBytes.Length > 8) Array.Resize(ref nameBytes, 8);
+                Array.Copy(nameBytes, 0, header, i * 0x10, nameBytes.Length);
 
-                uint size = (uint)fileData[i].Length;
-                Array.Copy(BitConverter.GetBytes(offset), 0, headerData, 0x8 + (i * 0x10), 0x4);
-                Array.Copy(BitConverter.GetBytes(size), 0, headerData, 0xC + (i * 0x10), 0x4);
-                offset += 0x200 - (size % 0x200) + size;
+                uint offset = (uint)(pos - SuperBlockSize);
+                uint size = (uint)s.Content.Length;
+                Array.Copy(BitConverter.GetBytes(offset), 0, header, 0x8 + (i * 0x10), 4);
+                Array.Copy(BitConverter.GetBytes(size), 0, header, 0xC + (i * 0x10), 4);
 
-                byte[] hash = sha.ComputeHash(fileData[i]);
-                Array.Copy(hash, 0, headerData, 0x200 - (0x20 * (i + 1)), 0x20);
+                byte[] hash = SHA256.HashData(s.Content);
+                // Section i's hash lives in m_Hash[7 - i] (offset 0x100 + (7 - i) * 0x20 = 0x200 - 0x20 * (i + 1)).
+                Array.Copy(hash, 0, header, SuperBlockSize - (0x20 * (i + 1)), 0x20);
+
+                pos += (int)size;
+                int pad = (SectionAlign - (pos % SectionAlign)) % SectionAlign;
+                pos += pad;
             }
 
-            using MemoryStream newFile = new MemoryStream();
-            new MemoryStream(headerData).CopyTo(newFile);
-            for (int i = 0; i < files.Length; i++)
+            byte[] result = new byte[pos];
+            Array.Copy(header, 0, result, 0, SuperBlockSize);
+            int writePos = SuperBlockSize;
+            foreach (Section s in sections)
             {
-                newFile.Write(fileData[i], 0, fileData[i].Length);
-                new MemoryStream(new byte[0x200 - (newFile.Length % 0x200)]).CopyTo(newFile);
+                Array.Copy(s.Content, 0, result, writePos, s.Content.Length);
+                writePos += s.Content.Length;
+                writePos += (SectionAlign - (writePos % SectionAlign)) % SectionAlign;
+            }
+            return result;
+        }
+
+        private sealed class Section
+        {
+            public string Name;
+            public byte[] Content;
+        }
+
+        private static List<Section> ResolveSections(string[] files, byte[] template)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string f in files)
+                map[Path.GetFileName(f)] = f;
+
+            List<(string Name, string Path)> resolved = new List<(string, string)>();
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            IEnumerable<string> order;
+            if (template != null)
+            {
+                var names = new List<string>();
+                for (int i = 0; i < MaxSections; i++)
+                {
+                    string name = Encoding.ASCII.GetString(template, i * 0x10, 8).TrimEnd('\0');
+                    if (!string.IsNullOrEmpty(name))
+                        names.Add(name);
+                }
+                order = names;
+            }
+            else
+            {
+                order = DefaultSectionOrder;
             }
 
-            Data = newFile.ToArray();
+            foreach (string name in order)
+            {
+                string path = ResolveSectionFile(map, name);
+                if (path != null && used.Add(path))
+                    resolved.Add((name, path));
+            }
+
+            // Include any remaining files the template didn't mention (keeps user-added data).
+            foreach (string f in files)
+            {
+                if (used.Contains(f)) continue;
+                string fn = Path.GetFileNameWithoutExtension(f);
+                if (string.Equals(fn, "code", StringComparison.OrdinalIgnoreCase))
+                    fn = ".code";
+                resolved.Add((fn, f));
+                used.Add(f);
+            }
+
+            if (resolved.Count > MaxSections)
+                throw new InvalidDataException($"Cannot package more than {MaxSections} files to ExeFS.");
+
+            var sections = new List<Section>(resolved.Count);
+            foreach (var (name, path) in resolved)
+                sections.Add(new Section { Name = name, Content = File.ReadAllBytes(path) });
+            return sections;
+        }
+
+        private static string ResolveSectionFile(Dictionary<string, string> map, string sectionName)
+        {
+            string[] candidates = sectionName.ToLowerInvariant() switch
+            {
+                ".code" => new[] { "code.bin", ".code.bin", ".code" },
+                "banner" => new[] { "banner.bin", "banner.bnr" },
+                "icon" => new[] { "icon.bin", "icon.icn" },
+                "logo" => new[] { "logo.bin", "logo.bcma.lz" },
+                _ => new[] { sectionName + ".bin", sectionName },
+            };
+            foreach (string c in candidates)
+                if (map.TryGetValue(c, out string path))
+                    return path;
+            return null;
+        }
+
+        // Looks for a 3dstool/HackingToolkit ExeFS template header (HeaderExeFS.bin / exefsheader.bin)
+        // in the ExeFS directory itself or in its parent (the game directory).
+        private static byte[] TryLoadTemplateHeader(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return null;
+            var dirs = new List<string> { dir };
+            string parent = Path.GetDirectoryName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.IsNullOrEmpty(parent)) dirs.Add(parent);
+
+            string[] names = { "HeaderExeFS.bin", "exefsheader.bin" };
+            foreach (string d in dirs)
+            {
+                if (!Directory.Exists(d)) continue;
+                foreach (string n in names)
+                {
+                    string hit = Directory.GetFiles(d).FirstOrDefault(f => string.Equals(Path.GetFileName(f), n, StringComparison.OrdinalIgnoreCase));
+                    if (hit == null) continue;
+                    byte[] bytes = File.ReadAllBytes(hit);
+                    if (bytes.Length >= SuperBlockSize) return bytes;
+                }
+            }
+            return null;
         }
     }
 }

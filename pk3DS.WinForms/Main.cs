@@ -100,7 +100,7 @@ namespace pk3DS.WinForms
         public static string ExeFSPath;
         public static string ExHeaderPath;
         private static string OfficialBuild = "1040";
-        private static string Version = "79"; //提交计数
+        private static string Version = "80"; //提交计数
         private static bool versionCheckFailed = false;
         private static bool ifVersionChecked = false;
         private static bool ifUpToDate = false;
@@ -3490,7 +3490,7 @@ namespace pk3DS.WinForms
                     {
                         try
                         {
-                            byte[] cfa = CTRUtil.BuildCFA(dir, exh.TitleID, contentTypeForDir[i], RTB_Status);
+                            byte[] cfa = CTRUtil.BuildCFA(dir, titleIdOverride ?? exh.TitleID, contentTypeForDir[i], RTB_Status);
                             if (cfa != null && cfa.Length > 0x200)
                                 extraContents.Add(cfa);
                         }

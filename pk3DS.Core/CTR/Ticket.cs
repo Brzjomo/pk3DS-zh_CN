@@ -25,6 +25,8 @@ namespace pk3DS.Core.CTR
 
         // Content Index (after header)
         // For simplicity, content index segment covering indices 0-1023
+        // Content indices to mark as present in the ticket (LSB-first bitmap, makerom style).
+        public System.Collections.Generic.List<int> ContentIndices = new System.Collections.Generic.List<int> { 0 };
 
         public byte[] Build()
         {
@@ -88,7 +90,7 @@ namespace pk3DS.Core.CTR
             int idxOff = hdr + 0x164; // 0x2A4
             // Content Index Header (0x28 bytes)
             WriteBE(data, idxOff + 0x00, 0x00010014u, 4); // unk0
-            int totalIdxSize = 0x28 + (1 * 0x84); // hdr + 1 segment
+            int totalIdxSize = 0x28 + (1 * 0x84); // hdr + 1 segment (covers indices 0-1023)
             WriteBE(data, idxOff + 0x04, (uint)totalIdxSize, 4); // totalSize
             WriteBE(data, idxOff + 0x08, 0x00000014u, 4); // unk1
             WriteBE(data, idxOff + 0x0C, 0x00010014u, 4); // unk2
@@ -100,10 +102,17 @@ namespace pk3DS.Core.CTR
             WriteBE(data, idxOff + 0x24, 0x00030000u, 4); // unk4
 
             // Content Index Data - 1 segment (0x84 bytes) at idxOff + 0x28
+            // Level 0 covers content indices 0-1023.
             int idxDataOff = idxOff + 0x28;
             WriteBE(data, idxDataOff + 0x00, 0u, 4); // level = 0
-            // index bitmap: bit 0 = content index 0 present (LSB)
-            data[idxDataOff + 0x04] = 0x01;
+            // Index bitmap is LSB-first per content index (makerom: index[i/8] |= 1 << (i & 7)):
+            // content 0 -> bit 0 (0x01), content 1 -> bit 1 (0x02), ...
+            var present = ContentIndices != null && ContentIndices.Count > 0 ? ContentIndices : new System.Collections.Generic.List<int> { 0 };
+            foreach (int ci in present)
+            {
+                int idx = ci & 0x3FF;
+                data[idxDataOff + 0x04 + (idx / 8)] |= (byte)(1 << (idx & 7));
+            }
 
             // Sign ticket body (everything after signature area) with makerom test key
             byte[] ticketSig = DebugPKI.SignRsa2048Sha256(data, sigSize, data.Length - sigSize);

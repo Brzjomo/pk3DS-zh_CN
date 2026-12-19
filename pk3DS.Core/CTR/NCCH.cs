@@ -12,6 +12,9 @@ namespace pk3DS.Core.CTR
         public Exheader Exheader;
         public byte[] logo;
         public byte[] plainregion;
+        // When true, BuildHeader keeps the signature bytes loaded from a retail/template header
+        // instead of re-signing (matching 3dstool/HackingToolkit rebuild behaviour).
+        public bool KeepHeaderSignature;
         public const uint MEDIA_UNIT_SIZE = 0x200;
 
         public class NCCHHeader
@@ -48,7 +51,7 @@ namespace pk3DS.Core.CTR
 
             public byte[] Data;
 
-            public void BuildHeader()
+            public void BuildHeader(bool sign = true)
             {
                 Data = new byte[0x200];
                 Array.Copy(Signature, Data, 0x100);
@@ -75,10 +78,18 @@ namespace pk3DS.Core.CTR
                 Array.Copy(ExefsHash, 0, Data, 0x1C0, 0x20);
                 Array.Copy(RomfsHash, 0, Data, 0x1E0, 0x20);
 
-                // Sign NCCH header (0x100 bytes at offset 0x100) with makerom test key
-                byte[] ncchSig = DebugPKI.SignRsa2048Sha256(Data, 0x100, 0x100);
-                Array.Copy(ncchSig, 0, Data, 0, 0x100);
-                Signature = ncchSig;
+                // Sign NCCH header (0x100 bytes at offset 0x100) with makerom test key.
+                // When a retail/template header was loaded, keep its signature bytes (3dstool does not re-sign).
+                if (sign)
+                {
+                    byte[] ncchSig = DebugPKI.SignRsa2048Sha256(Data, 0x100, 0x100);
+                    Array.Copy(ncchSig, 0, Data, 0, 0x100);
+                    Signature = ncchSig;
+                }
+                else
+                {
+                    Array.Copy(Data, 0, Signature, 0, Math.Min(Signature.Length, 0x100));
+                }
             }
 
             public void BuildHeaderFromBytes(byte[] data)
@@ -147,6 +158,8 @@ namespace pk3DS.Core.CTR
             ExtractExheader(NCCH_PATH, outputDirectory, TB_Progress);
             ExtractExeFS(NCCH_PATH, outputDirectory, TB_Progress);
             ExtractRomFS(NCCH_PATH, outputDirectory, TB_Progress, PB_Show);
+            WriteHeaderToFile(outputDirectory, TB_Progress);
+            WritePlainRegionAndLogo(outputDirectory, TB_Progress);
         }
 
         private void ExtractExheader(string NCCH_PATH, string outputDirectory, RichTextBox TB_Progress = null)
@@ -180,6 +193,8 @@ namespace pk3DS.Core.CTR
             }
 
             File.WriteAllBytes(exefsbinpath, exefsbytes);
+            // Keep the ExeFS super block as a template header so a rebuild preserves section order.
+            File.WriteAllBytes(Path.Combine(outputDirectory, "exefsheader.bin"), exefsbytes.AsSpan(0, 0x200).ToArray());
             ExeFS.UnpackExeFS(exefsbinpath, exefspath);
             File.Delete(exefsbinpath);
         }

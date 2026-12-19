@@ -23,11 +23,10 @@ namespace pk3DS.Core.CTR
 
         public byte[] GetSuperBlockHash()
         {
-            // Hash the full extended header (Data + AccessDescriptor) to match ExheaderSize in media units
-            byte[] full = new byte[Data.Length + AccessDescriptor.Length];
-            Array.Copy(Data, full, Data.Length);
-            Array.Copy(AccessDescriptor, 0, full, Data.Length, AccessDescriptor.Length);
-            return SHA256.HashData(full);
+            // The NCCH header's ExHeader hash covers the extended header only (0x400 bytes),
+            // matching 3dstool (`SHA256(pBuffer, sizeof(NcchExtendedHeader))`) and the retail header.
+            // Data holds the extended header (0x400); AccessDescriptor is the separate access descriptor.
+            return SHA256.HashData(Data);
         }
 
         public string GetSerial()
