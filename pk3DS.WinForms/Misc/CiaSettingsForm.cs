@@ -19,6 +19,7 @@ namespace pk3DS.WinForms
             OriginalProductCode = originalProductCode;
             InitializeComponent();
             L_RomTitleId.Text = $"{Strings.CiaSettings_RomTitleId}: 0x{romTitleId:X016}";
+            RB_AutoGen.Text = Strings.CiaSettings_AutoGenerate;
             TB_Manual.Text = romTitleId.ToString("X16");
             TB_ProductCode.Text = originalProductCode;
 
@@ -110,10 +111,20 @@ namespace pk3DS.WinForms
             }
 
             // Validate Title ID for manual entry
-            if (RB_Manual.Checked && !ManualTitleId.HasValue)
+            if (RB_Manual.Checked)
             {
-                WinFormsUtil.Alert(Strings.CiaSettings_InvalidTitleId);
-                return;
+                if (!ManualTitleId.HasValue)
+                {
+                    WinFormsUtil.Alert(Strings.CiaSettings_InvalidTitleId);
+                    return;
+                }
+                ulong targetId = ManualTitleId.Value;
+                // Base applications use the 0x00040000_XXXXXXXX category with a trailing 0x00 byte.
+                if ((targetId >> 32) != 0x00040000UL || (targetId & 0xFF) != 0)
+                {
+                    WinFormsUtil.Alert(Strings.CiaSettings_InvalidTitleIdFormat);
+                    return;
+                }
             }
 
             // Validate Product Code format

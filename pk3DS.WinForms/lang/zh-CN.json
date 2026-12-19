@@ -387,8 +387,9 @@
   "CiaSettings.Title": "CIA 构建设置",
   "CiaSettings.RomTitleId": "ROM Title ID",
   "CiaSettings.ModifyTitleId": "修改 Title ID",
-  "CiaSettings.AutoGenerate": "自动生成唯一 ID (推荐)",
+  "CiaSettings.AutoGenerate": "自动生成唯一 ID",
   "CiaSettings.Manual": "手动指定 (16 位十六进制):",
   "CiaSettings.InvalidTitleId": "无效的 Title ID，请输入 16 位十六进制数。",
+  "CiaSettings.InvalidTitleIdFormat": "Title ID 格式无效：应为 00040000XXXXXXXX 且末字节为 00 的基础游戏 ID。",
   "CiaSettings.InvalidProductCode": "Product Code 格式无效，应为 CTR-P-XXXX (4 位字母或数字)."
 }

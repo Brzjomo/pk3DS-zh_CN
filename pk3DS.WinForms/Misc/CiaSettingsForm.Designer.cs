@@ -57,7 +57,7 @@ namespace pk3DS.WinForms
             RB_AutoGen.Size = new System.Drawing.Size(151, 21);
             RB_AutoGen.TabIndex = 2;
             RB_AutoGen.TabStop = true;
-            RB_AutoGen.Text = "自动生成唯一 ID (推荐)";
+            RB_AutoGen.Text = "自动生成唯一 ID";
             RB_AutoGen.UseVisualStyleBackColor = true;
             RB_AutoGen.CheckedChanged += RB_AutoGen_CheckedChanged;
             // 
