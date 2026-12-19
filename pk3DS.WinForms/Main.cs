@@ -100,7 +100,7 @@ namespace pk3DS.WinForms
         public static string ExeFSPath;
         public static string ExHeaderPath;
         private static string OfficialBuild = "1040";
-        private static string Version = "81"; //提交计数
+        private static string Version = "82"; //提交计数
         private static bool versionCheckFailed = false;
         private static bool ifVersionChecked = false;
         private static bool ifUpToDate = false;
@@ -2314,7 +2314,7 @@ namespace pk3DS.WinForms
         {
             if (ThreadActive())
                 return;
-            var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_ExtractCXI_Desc, Strings.Main_ExtractCXI_Desc2);
+            var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_ExtractCXI_Desc, Strings.Main_ExtractCXI_Desc2, Strings.Main_ExtractCXIHint);
             if (prompt != DialogResult.OK)
                 return;
 

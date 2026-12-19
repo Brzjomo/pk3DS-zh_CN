@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
@@ -8,8 +7,8 @@ using System.Windows.Forms;
 namespace pk3DS.Core.CTR
 {
     /// <summary>
-    /// Native extraction of decrypted CIA (.cia) and 3DS (.3ds/.cci, NCSD) images into a directory
-    /// that pk3DS can open directly and rebuild (no external tools such as HackingToolkit/3dstool needed).
+    /// Native extraction of CIA (.cia) and 3DS (.3ds/.cci, NCSD) images into a directory that pk3DS can
+    /// open directly and rebuild (no external tools such as HackingToolkit/3dstool needed).
     ///
     /// Output layout (same names HackingToolkit3DS produces, so rebuild templates are found):
     ///   ExtractedExeFS/   code.bin, banner.bin, icon.bin, ...
@@ -18,10 +17,11 @@ namespace pk3DS.Core.CTR
     ///   ExtractedDownloadPlay/ + HeaderNCCH2.bin, ExtractedN3DSUpdate/ + HeaderNCCH6.bin, ExtractedO3DSUpdate/ + HeaderNCCH7.bin
     ///   DecryptedExHeader.bin (0x800), HeaderNCCH0.bin, HeaderExeFS.bin, LogoLZ.bin, PlainRGN.bin
     ///
-    /// Supported NCCH encryption:
-    ///   * NoCrypto (Flags[7] &amp; 4)                         -> plaintext, used by decrypted ROMs and CIAs
-    ///   * FixedCryptoKey with the zero key (Flags[7] &amp; 1)  -> AES-CTR decrypted on the fly (older pk3DS builds)
-    /// Console-key encrypted ROMs (retail dumps) must be decrypted first (e.g. with "Batch CIA 3DS Decryptor").
+    /// Supported inputs:
+    ///   * Decrypted (NoCrypto) contents                        -> plaintext
+    ///   * Retail encrypted CIA contents (TMD type bit 0)       -> AES-CBC decrypted with the ticket title key
+    ///   * Retail encrypted NCCH images (Flags[7] bit 0 clear)  -> AES-CTR decrypted with the retail key slots,
+    ///     including extra NCCH crypto (Flags[3]), fixed crypto keys and 9.6+ seed crypto (seeddb / CDN)
     /// </summary>
     public static class GameExtractor
     {
@@ -31,8 +31,8 @@ namespace pk3DS.Core.CTR
         private const int SectionRomFs = 3;
 
         /// <summary>
-        /// Extracts a (decrypted) CIA file. Contents are taken from the TMD content records and mapped to
-        /// partitions by content index (0 = main, 1 = manual, 2 = download play, 6/7 = update data).
+        /// Extracts a CIA file. Contents are taken from the TMD content records and mapped to partitions by
+        /// content index (0 = main, 1 = manual, 2 = download play, 6/7 = update data).
         /// </summary>
         public static bool ExtractCia(string ciaPath, string outputDirectory, RichTextBox TB_Progress = null, ProgressBar PB_Show = null)
         {
@@ -60,6 +60,9 @@ namespace pk3DS.Core.CTR
             if (tmdSize < 0xB04 || tmdOffset + tmdSize > fileLength)
                 throw new InvalidDataException("CIA TMD is missing or truncated.");
 
+            byte[] ticket = new byte[tikSize];
+            whole.ReadExactly(tikOffset, ticket, ticket.Length);
+
             byte[] tmd = new byte[tmdSize];
             whole.ReadExactly(tmdOffset, tmd, tmd.Length);
 
@@ -71,6 +74,7 @@ namespace pk3DS.Core.CTR
             Directory.CreateDirectory(outputDirectory);
             Log(TB_Progress, $"CIA contains {contentCount} content(s) (content size 0x{contentSize:X}).");
 
+            byte[] titleKey = null;
             long cursor = 0;
             for (int i = 0; i < contentCount; i++)
             {
@@ -81,8 +85,6 @@ namespace pk3DS.Core.CTR
                 ushort flags = ReadBE16(tmd, rec + 6);
                 ulong size = ReadBE64(tmd, rec + 8);
 
-                if ((flags & 0x0001) != 0)
-                    throw new InvalidDataException("CIA content is title-key encrypted; decrypt the CIA first (e.g. with Batch CIA 3DS Decryptor).");
                 if (size == 0)
                     continue;
 
@@ -90,8 +92,25 @@ namespace pk3DS.Core.CTR
                 if (offset + (long)size > fileLength)
                     throw new InvalidDataException($"CIA content {index} is truncated.");
 
-                Log(TB_Progress, $"Extracting content index {index} (0x{size:X} bytes)...");
-                ExtractNcchPartition(ciaPath, offset, (long)size, outputDirectory, index, TB_Progress, PB_Show);
+                bool contentEncrypted = (flags & 0x0001) != 0;
+                Log(TB_Progress, $"Extracting content index {index} (0x{size:X} bytes){(contentEncrypted ? ", title-key encrypted" : string.Empty)}...");
+                IByteReader content = new RangeReader(ciaPath, offset, (long)size);
+                try
+                {
+                    if (contentEncrypted)
+                    {
+                        titleKey ??= ResolveTitleKey(ticket, ciaPath, offset, (long)size, index);
+                        byte[] iv = new byte[16];
+                        iv[0] = (byte)(index >> 8);
+                        iv[1] = (byte)index;
+                        content = new CbcReader(content, titleKey, iv);
+                    }
+                    ExtractNcchPartition(content, (long)size, ciaPath, outputDirectory, index, TB_Progress, PB_Show);
+                }
+                finally
+                {
+                    (content as IDisposable)?.Dispose();
+                }
                 cursor = Align64(cursor + (long)size);
             }
 
@@ -133,7 +152,8 @@ namespace pk3DS.Core.CTR
                     continue;
 
                 Log(TB_Progress, $"Extracting partition {i} (0x{length:X} bytes)...");
-                ExtractNcchPartition(romPath, offset, length, outputDirectory, i, TB_Progress, PB_Show);
+                using var content = new RangeReader(romPath, offset, length);
+                ExtractNcchPartition(content, length, romPath, outputDirectory, i, TB_Progress, PB_Show);
                 extractedAny = true;
             }
 
@@ -144,21 +164,22 @@ namespace pk3DS.Core.CTR
             return true;
         }
 
-        private static void ExtractNcchPartition(string containerPath, long baseOffset, long length, string outputDirectory, int partitionIndex, RichTextBox TB_Progress, ProgressBar PB_Show)
+        private static void ExtractNcchPartition(IByteReader content, long length, string containerPath, string outputDirectory, int partitionIndex, RichTextBox TB_Progress, ProgressBar PB_Show)
         {
-            using var part = new RangeReader(containerPath, baseOffset, length);
             byte[] header = new byte[0x200];
-            part.ReadExactly(0, header, header.Length);
+            content.ReadExactly(0, header, header.Length);
             if (Encoding.ASCII.GetString(header, 0x100, 4) != "NCCH")
-                throw new InvalidDataException($"Partition {partitionIndex} is not an NCCH image.");
+                throw new InvalidDataException($"Partition {partitionIndex} is not an NCCH image (decryption failed or content is corrupted).");
 
             byte flags7 = header[0x18F];
             bool noCrypto = (flags7 & 0x04) != 0;
-            bool fixedCrypto = !noCrypto && (flags7 & 0x01) != 0;
-            if (!noCrypto && !fixedCrypto)
-                throw new InvalidDataException("NCCH is encrypted with console-specific keys; decrypt the ROM first (e.g. with Batch CIA 3DS Decryptor).");
+            bool encrypted = !noCrypto;
+            bool fixedCrypto = encrypted && (flags7 & 0x01) != 0;
+            bool seedCrypto = encrypted && (flags7 & 0x20) != 0;
+            byte flags3 = header[0x18B];
+            bool extraCrypto = encrypted && flags3 != 0;
 
-            ulong programId = BitConverter.ToUInt64(header, 0x118);
+            ulong titleId = BitConverter.ToUInt64(header, 0x108);
             uint exhSizeField = BitConverter.ToUInt32(header, 0x180);
             bool hasExheader = exhSizeField == 0x400;
             uint plainOffset = BitConverter.ToUInt32(header, 0x190);
@@ -170,41 +191,78 @@ namespace pk3DS.Core.CTR
             uint romfsOffset = BitConverter.ToUInt32(header, 0x1B0);
             uint romfsSize = BitConverter.ToUInt32(header, 0x1B4);
 
+            // Keys for encrypted NCCH images (retail KeyX/KeyY scramble, fixed crypto keys, or 9.6+ seed crypto).
+            byte[] exheaderKey = null, exefsStdKey = null, exefsExtraKey = null, romfsKey = null;
+            if (encrypted)
+            {
+                byte[] rawKeyY = header.AsSpan(0, 16).ToArray();
+                byte[] effectiveKeyY = rawKeyY;
+                if (seedCrypto)
+                {
+                    byte[] seed = SeedDatabase.GetSeed(titleId, containerPath);
+                    if (seed == null)
+                        throw new InvalidDataException($"NCCH uses 9.6 seed crypto but no seed was found for title {titleId:X16}. Place seeddb.bin next to pk3DS or the ROM, or decrypt the ROM first.");
+                    uint seedcheck = (uint)((header[0x114] << 24) | (header[0x115] << 16) | (header[0x116] << 8) | header[0x117]);
+                    if (!SeedDatabase.VerifySeed(seed, titleId, seedcheck))
+                        throw new InvalidDataException($"Seed check failed for title {titleId:X16} (wrong or outdated seeddb).");
+                    effectiveKeyY = SeedDatabase.DeriveKeyY(rawKeyY, seed);
+                }
+
+                int extraIndex = RetailCrypto.GetKeySlotIndex(flags3);
+                byte[] fixedKey = null;
+                if (fixedCrypto)
+                    fixedKey = (header[0x10B] & 0x10) != 0 ? RetailCrypto.FixedSystemKey : new byte[16];
+
+                // Standard key (slot 0x2C + raw KeyY) covers ExHeader and ExeFS; the "extra" key
+                // (Flags[3] slot + seed-derived KeyY when seed crypto is used) covers the rest of ExeFS and RomFS.
+                exheaderKey = fixedCrypto ? fixedKey : RetailCrypto.Scramble(RetailCrypto.NcchKeyX[0], rawKeyY);
+                exefsStdKey = fixedCrypto ? fixedKey : RetailCrypto.Scramble(RetailCrypto.NcchKeyX[0], rawKeyY);
+                exefsExtraKey = extraCrypto ? RetailCrypto.Scramble(RetailCrypto.NcchKeyX[extraIndex], effectiveKeyY) : exefsStdKey;
+                romfsKey = fixedCrypto ? fixedKey : RetailCrypto.Scramble(RetailCrypto.NcchKeyX[extraIndex], effectiveKeyY);
+            }
+
             // NCCH header template for the rebuild step (HeaderNCCH0.bin / HeaderNCCH1.bin / ...).
             File.WriteAllBytes(Path.Combine(outputDirectory, $"HeaderNCCH{partitionIndex}.bin"), header);
 
-            // Extended header (0x400) + access descriptor (0x400) = 0x800, AES-CTR encrypted (section id 1).
+            byte[] counterExHeader = NcchCounter(header, SectionExHeader);
+            byte[] counterExeFs = NcchCounter(header, SectionExeFs);
+            byte[] counterRomFs = NcchCounter(header, SectionRomFs);
+
+            // Extended header (0x400) + access descriptor (0x400) = 0x800, AES-CTR encrypted.
             if (hasExheader)
             {
+                IByteReader r = new SliceReader(content, 0x200, 0x800);
+                if (encrypted)
+                    r = new CtrReader(r, exheaderKey, counterExHeader);
                 byte[] exh = new byte[0x800];
-                using (var r = OpenSectionReader(containerPath, baseOffset + 0x200, exh.Length, fixedCrypto, programId, SectionExHeader))
-                    r.ReadExactly(0, exh, exh.Length);
+                r.ReadExactly(0, exh, exh.Length);
                 File.WriteAllBytes(Path.Combine(outputDirectory, "DecryptedExHeader.bin"), exh);
             }
 
-            // Logo region (never encrypted)
+            // Logo and Plain regions are never NCCH-encrypted (they may still sit inside an encrypted CIA content).
             if (logoSize > 0)
             {
                 byte[] logo = new byte[(long)logoSize * MediaUnit];
-                part.ReadExactly((long)logoOffset * MediaUnit, logo, logo.Length);
+                content.ReadExactly((long)logoOffset * MediaUnit, logo, logo.Length);
                 File.WriteAllBytes(Path.Combine(outputDirectory, "LogoLZ.bin"), logo);
             }
-
-            // Plain region (never encrypted)
             if (plainSize > 0)
             {
                 byte[] plain = new byte[(long)plainSize * MediaUnit];
-                part.ReadExactly((long)plainOffset * MediaUnit, plain, plain.Length);
+                content.ReadExactly((long)plainOffset * MediaUnit, plain, plain.Length);
                 File.WriteAllBytes(Path.Combine(outputDirectory, "PlainRGN.bin"), plain);
             }
 
-            // ExeFS (section id 2)
+            // ExeFS
             if (exefsSize > 0)
             {
                 long exefsLength = (long)exefsSize * MediaUnit;
-                using var exefsReader = OpenSectionReader(containerPath, baseOffset + (long)exefsOffset * MediaUnit, exefsLength, fixedCrypto, programId, SectionExeFs);
+                IByteReader exefs = new SliceReader(content, (long)exefsOffset * MediaUnit, exefsLength);
                 byte[] super = new byte[0x200];
-                exefsReader.ReadExactly(0, super, super.Length);
+                if (encrypted)
+                    new CtrReader(exefs, exefsStdKey, counterExeFs).ReadExactly(0, super, super.Length);
+                else
+                    exefs.ReadExactly(0, super, super.Length);
                 if (partitionIndex == 0)
                     File.WriteAllBytes(Path.Combine(outputDirectory, "HeaderExeFS.bin"), super);
 
@@ -221,31 +279,128 @@ namespace pk3DS.Core.CTR
                         continue;
                     if (0x200L + secOffset + secSize > exefsLength)
                         throw new InvalidDataException($"ExeFS section '{name}' is out of bounds.");
+                    IByteReader secView = new SliceReader(exefs, 0x200L + secOffset, secSize);
+                    IByteReader secReader = secView;
+                    if (encrypted)
+                    {
+                        // Under "extra crypto" the icon and banner sections stay on the standard key while the
+                        // rest of ExeFS uses the extra key (matching decrypt.py / 3DS firmware).
+                        bool standardSection = name == "icon" || name == "banner";
+                        byte[] key = extraCrypto && !standardSection ? exefsExtraKey : exefsStdKey;
+                        byte[] ctr = AddToCounter(counterExeFs, (0x200L + secOffset) / 16);
+                        secReader = new CtrReader(secView, key, ctr);
+                    }
                     byte[] data = new byte[secSize];
-                    exefsReader.ReadExactly(0x200 + secOffset, data, data.Length);
+                    secReader.ReadExactly(0, data, data.Length);
                     string fileName = name == ".code" ? "code.bin" : name + ".bin";
                     File.WriteAllBytes(Path.Combine(exefsDir, fileName), data);
                     Log(TB_Progress, $"  ExeFS section {name} ({secSize} bytes)");
                 }
             }
 
-            // RomFS (section id 3)
+            // RomFS
             if (romfsSize > 0)
             {
                 long romfsLength = (long)romfsSize * MediaUnit;
                 string romfsDir = Path.Combine(outputDirectory, partitionIndex == 0 ? "ExtractedRomFS" : PartitionDirectoryName(partitionIndex));
                 Log(TB_Progress, $"Extracting RomFS ({Path.GetFileName(romfsDir)}, 0x{romfsLength:X} bytes)...");
-                using var romfsReader = OpenSectionReader(containerPath, baseOffset + (long)romfsOffset * MediaUnit, romfsLength, fixedCrypto, programId, SectionRomFs);
-                RomFS.ExtractRomFSFromSource((off, buf, cnt) => romfsReader.Read(off, buf, cnt), romfsReader.Length, romfsDir, TB_Progress, PB_Show);
+                IByteReader romfs = new SliceReader(content, (long)romfsOffset * MediaUnit, romfsLength);
+                if (encrypted)
+                    romfs = new CtrReader(romfs, romfsKey, counterRomFs);
+                RomFS.ExtractRomFSFromSource((off, buf, cnt) => romfs.Read(off, buf, cnt), romfs.Length, romfsDir, TB_Progress, PB_Show);
             }
         }
 
-        private static IByteReader OpenSectionReader(string containerPath, long absoluteOffset, long length, bool fixedCrypto, ulong programId, int sectionId)
+        /// <summary>
+        /// Derives the CIA content title key from the ticket (KeyId selects one of the retail common keys,
+        /// with the legacy common key tried as a fallback for KeyId 0). The candidate key is validated by
+        /// decrypting the first block of the content and checking for the "NCCH" magic.
+        /// </summary>
+        private static byte[] ResolveTitleKey(byte[] ticket, string ciaPath, long contentOffset, long contentSize, ushort contentIndex)
         {
-            var range = new RangeReader(containerPath, absoluteOffset, length);
-            if (!fixedCrypto)
-                return range;
-            return new FixedCryptoReader(range, programId, sectionId);
+            if (ticket == null || ticket.Length < 0x350)
+                throw new InvalidDataException("CIA ticket is missing or too short to hold a title key.");
+            int keyId = ticket[0x1F1];
+            byte[] encryptedKey = ticket.AsSpan(0x1BF, 16).ToArray();
+            byte[] titleIdBe = ticket.AsSpan(0x1DC, 8).ToArray();
+            byte[] iv = new byte[16];
+            iv[0] = (byte)(contentIndex >> 8);
+            iv[1] = (byte)contentIndex;
+
+            var candidates = new System.Collections.Generic.List<byte[]>();
+            if (keyId >= 0 && keyId < RetailCrypto.CommonKeys.Length)
+                candidates.Add(RetailCrypto.CommonKeys[keyId]);
+            if (keyId == 0)
+                candidates.Add(RetailCrypto.LegacyCommonKey);
+
+            foreach (byte[] commonKey in candidates)
+            {
+                byte[] titleKey = RetailCrypto.DecryptTitleKeyWith(encryptedKey, titleIdBe, commonKey);
+                using var raw = new RangeReader(ciaPath, contentOffset, Math.Min(contentSize, 0x200));
+                using var cbc = new CbcReader(raw, titleKey, iv);
+                byte[] test = new byte[0x200];
+                int got = cbc.Read(0, test, test.Length);
+                if (got >= 0x104 && test[0x100] == 'N' && test[0x101] == 'C' && test[0x102] == 'C' && test[0x103] == 'H')
+                    return titleKey;
+            }
+
+            throw new InvalidDataException("Failed to decrypt the CIA title key (unsupported common key index or not a valid CIA).");
+        }
+
+        /// <summary>
+        /// Builds the 16-byte AES-CTR counter for an NCCH section:
+        /// format 0/2: BE64(programId) || sectionType || 7 zero bytes; format 1 uses the legacy layout.
+        /// </summary>
+        private static byte[] NcchCounter(byte[] header, int sectionType)
+        {
+            byte[] ctr = new byte[16];
+            if (header[0x112] == 1)
+            {
+                // Legacy NCCH (pre-2011): title id bytes as stored, section offset in the last four bytes.
+                Array.Copy(header, 0x108, ctr, 0, 8);
+                uint offset = sectionType == SectionExHeader ? 0x200u
+                    : sectionType == SectionExeFs ? BitConverter.ToUInt32(header, 0x1A0) * MediaUnit
+                    : BitConverter.ToUInt32(header, 0x1B0) * MediaUnit;
+                ctr[12] = (byte)(offset >> 24);
+                ctr[13] = (byte)(offset >> 16);
+                ctr[14] = (byte)(offset >> 8);
+                ctr[15] = (byte)offset;
+            }
+            else
+            {
+                ulong programId = BitConverter.ToUInt64(header, 0x118);
+                for (int i = 0; i < 8; i++)
+                    ctr[i] = (byte)(programId >> ((7 - i) * 8));
+                ctr[8] = (byte)sectionType;
+            }
+            return ctr;
+        }
+
+        private static byte[] AddToCounter(byte[] counter, long blocks)
+        {
+            byte[] result = (byte[])counter.Clone();
+            AddBlocks(result, (ulong)blocks);
+            return result;
+        }
+
+        internal static void AddBlocks(byte[] counter, ulong blocks)
+        {
+            ulong carry = blocks;
+            for (int i = 15; i >= 0 && carry > 0; i--)
+            {
+                ulong sum = counter[i] + (carry & 0xFF);
+                counter[i] = (byte)sum;
+                carry = (carry >> 8) + (sum >> 8);
+            }
+        }
+
+        internal static void IncrementCounter(byte[] counter)
+        {
+            for (int i = 15; i >= 0; i--)
+            {
+                if (++counter[i] != 0)
+                    return;
+            }
         }
 
         private static string PartitionDirectoryName(int index) => index switch
@@ -276,13 +431,39 @@ namespace pk3DS.Core.CTR
         }
 
         /// <summary>Random-access reader for a byte range inside a file.</summary>
-        internal interface IByteReader : IDisposable
+        internal interface IByteReader
         {
             long Length { get; }
             int Read(long offset, byte[] buffer, int count);
         }
 
-        internal sealed class RangeReader : IByteReader
+        internal sealed class SliceReader : IByteReader
+        {
+            private readonly IByteReader _inner;
+            private readonly long _offset;
+            private readonly long _length;
+
+            public SliceReader(IByteReader inner, long offset, long length)
+            {
+                if (offset < 0 || length < 0 || offset + length > inner.Length)
+                    throw new ArgumentOutOfRangeException(nameof(length), "Slice is outside of the source range.");
+                _inner = inner;
+                _offset = offset;
+                _length = length;
+            }
+
+            public long Length => _length;
+
+            public int Read(long offset, byte[] buffer, int count)
+            {
+                if (count <= 0 || offset < 0 || offset >= _length)
+                    return 0;
+                int want = (int)Math.Min(count, _length - offset);
+                return _inner.Read(_offset + offset, buffer, want);
+            }
+        }
+
+        internal sealed class RangeReader : IByteReader, IDisposable
         {
             private readonly FileStream _stream;
             private readonly long _baseOffset;
@@ -322,29 +503,78 @@ namespace pk3DS.Core.CTR
         }
 
         /// <summary>
-        /// AES-CTR decrypting view over an NCCH section using the FixedCryptoKey (all-zero key, zero keyY).
-        /// Counter = BE64(programId) || BE64((sectionId << 56) + blockIndex), matching 3dstool/pk3DS.
+        /// AES-128-CBC decrypting view (used for title-key encrypted CIA contents, IV = content index).
+        /// The IV chain is reconstructed from the previous ciphertext block, so reads may start anywhere.
         /// </summary>
-        internal sealed class FixedCryptoReader : IByteReader
+        internal sealed class CbcReader : IByteReader, IDisposable
+        {
+            private readonly IByteReader _inner;
+            private readonly Aes _aes;
+            private readonly byte[] _iv;
+
+            public CbcReader(IByteReader inner, byte[] key, byte[] iv)
+            {
+                _inner = inner;
+                _iv = (byte[])iv.Clone();
+                _aes = Aes.Create();
+                _aes.Key = key;
+            }
+
+            public long Length => _inner.Length;
+
+            public int Read(long offset, byte[] buffer, int count)
+            {
+                if (count <= 0 || offset < 0 || offset >= _inner.Length)
+                    return 0;
+                int want = (int)Math.Min(count, _inner.Length - offset);
+                long aligned = offset & ~0xFL;
+                int lead = (int)(offset - aligned);
+                int need = lead + want;
+                int alignedTotal = (need + 0xF) & ~0xF;
+                long available = _inner.Length - aligned;
+                int decLen = (int)Math.Min(alignedTotal, available & ~0xFL);
+                if (decLen <= lead)
+                    return 0;
+
+                byte[] cipher = new byte[decLen];
+                _inner.ReadExactly(aligned, cipher, decLen);
+                byte[] prev = new byte[16];
+                if (aligned == 0)
+                    Array.Copy(_iv, 0, prev, 0, 16);
+                else
+                    _inner.ReadExactly(aligned - 16, prev, 16);
+                byte[] plain = _aes.DecryptCbc(cipher, prev, PaddingMode.None);
+                int usable = Math.Min(want, decLen - lead);
+                Array.Copy(plain, lead, buffer, 0, usable);
+                return usable;
+            }
+
+            public void Dispose()
+            {
+                _aes.Dispose();
+                (_inner as IDisposable)?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// AES-128-CTR decrypting view over an NCCH section. The 128-bit big-endian counter starts at
+        /// <paramref name="initialCounter"/>; reads at any offset add the block index to it.
+        /// </summary>
+        internal sealed class CtrReader : IByteReader
         {
             private const int CounterChunk = 0x10000; // 4096 counter blocks per AES call
             private readonly IByteReader _inner;
-            private readonly ulong _programId;
-            private readonly int _sectionId;
+            private readonly byte[] _initialCounter;
             private readonly Aes _aes;
             private readonly byte[] _counterBuffer = new byte[CounterChunk];
             private readonly byte[] _keyStream = new byte[CounterChunk];
-            private readonly byte[] _programIdBytes = new byte[8];
 
-            public FixedCryptoReader(IByteReader inner, ulong programId, int sectionId)
+            public CtrReader(IByteReader inner, byte[] key, byte[] initialCounter)
             {
                 _inner = inner;
-                _programId = programId;
-                _sectionId = sectionId;
-                for (int i = 0; i < 8; i++)
-                    _programIdBytes[i] = (byte)(programId >> ((7 - i) * 8));
+                _initialCounter = (byte[])initialCounter.Clone();
                 _aes = Aes.Create();
-                _aes.Key = new byte[16];
+                _aes.Key = key;
                 _aes.Mode = CipherMode.ECB;
                 _aes.Padding = PaddingMode.None;
             }
@@ -356,48 +586,41 @@ namespace pk3DS.Core.CTR
                 if (count <= 0 || offset < 0 || offset >= _inner.Length)
                     return 0;
                 int want = (int)Math.Min(count, _inner.Length - offset);
-                long alignedOffset = offset & ~0xFL;
-                int lead = (int)(offset - alignedOffset);
+                long aligned = offset & ~0xFL;
+                int lead = (int)(offset - aligned);
                 int need = lead + want;
                 int alignedTotal = (need + 0xF) & ~0xF;
-                byte[] cipher = new byte[alignedTotal];
-                int got = _inner.Read(alignedOffset, cipher, alignedTotal);
+                byte[] data = new byte[alignedTotal];
+                int got = _inner.Read(aligned, data, alignedTotal);
                 if (got <= lead)
                     return 0;
                 if (got < alignedTotal)
-                    Array.Clear(cipher, got, alignedTotal - got);
+                    Array.Clear(data, got, alignedTotal - got);
 
-                ulong baseCounter = ((ulong)_sectionId << 56) + (ulong)(alignedOffset / 16);
+                byte[] counter = (byte[])_initialCounter.Clone();
+                AddBlocks(counter, (ulong)(aligned / 16));
                 for (int done = 0; done < alignedTotal;)
                 {
                     int n = Math.Min(CounterChunk, alignedTotal - done);
                     for (int off = 0; off < n; off += 16)
                     {
-                        ulong counter = baseCounter + (ulong)((done + off) / 16);
-                        Array.Copy(_programIdBytes, 0, _counterBuffer, off, 8);
-                        for (int i = 0; i < 8; i++)
-                            _counterBuffer[off + 8 + i] = (byte)(counter >> ((7 - i) * 8));
+                        Array.Copy(counter, 0, _counterBuffer, off, 16);
+                        IncrementCounter(counter);
                     }
                     _aes.EncryptEcb(_counterBuffer.AsSpan(0, n), _keyStream.AsSpan(0, n), PaddingMode.None);
                     for (int i = 0; i < n; i++)
-                        cipher[done + i] ^= _keyStream[i];
+                        data[done + i] ^= _keyStream[i];
                     done += n;
                 }
 
                 int usable = Math.Min(want, got - lead);
-                Array.Copy(cipher, lead, buffer, 0, usable);
+                Array.Copy(data, lead, buffer, 0, usable);
                 return usable;
-            }
-
-            public void Dispose()
-            {
-                _aes.Dispose();
-                _inner.Dispose();
             }
         }
     }
 
-    internal static class ByteReaderExtensions
+    internal static class GameExtractorByteReaderExtensions
     {
         public static void ReadExactly(this GameExtractor.IByteReader reader, long offset, byte[] buffer, int count)
         {
