@@ -134,51 +134,13 @@ namespace pk3DS.Core.CTR
             return header;
         }
 
+        /// <summary>
+        /// Extracts an NCSD image (.3ds/.cci) into a directory that pk3DS can open and rebuild.
+        /// Kept for API compatibility; delegates to <see cref="GameExtractor.Extract3ds"/>.
+        /// </summary>
         public void ExtractFilesFromNCSD(string NCSD_PATH, string outputDirectory, RichTextBox TB_Progress = null, ProgressBar PB_Show = null)
         {
-            if (!Directory.Exists(outputDirectory))
-                Directory.CreateDirectory(outputDirectory);
-
-            UpdateTB(TB_Progress, "Extracting game data (CXI) from .3DS file...");
-            byte[] headerBytes = new byte[0x200];
-            using (FileStream fs = new FileStream(NCSD_PATH, FileMode.Open, FileAccess.Read))
-            {
-                fs.Read(headerBytes, 0, headerBytes.Length);
-            }
-
-            Header = CreateHeaderFromBytes(headerBytes);
-            string ncchPath = ExtractCXIfromNCSD(NCSD_PATH, outputDirectory, Header.OffsetSizeTable[0].Size, PB_Show);
-            UpdateTB(TB_Progress, "CXI extracted, extracting files from CXI...");
-            NCCH ncch = new NCCH();
-            ncch.ExtractNCCHFromFile(ncchPath, outputDirectory, TB_Progress, PB_Show);
-            File.Delete(ncchPath);
-        }
-
-        private static string ExtractCXIfromNCSD(string NCSD_PATH, string outputDirectory, uint ncchSize, ProgressBar PB_Show = null)
-        {
-            byte[] buffer = new byte[MEDIA_UNIT_SIZE * 10];
-            string outputFile = Path.Combine(outputDirectory, "game.cxi");
-            if (PB_Show.InvokeRequired)
-            {
-                PB_Show.Invoke((MethodInvoker)delegate { PB_Show.Minimum = 0; PB_Show.Step = 1; PB_Show.Value = 0; PB_Show.Maximum = Convert.ToInt32(ncchSize); });
-            }
-            else { PB_Show.Minimum = 0; PB_Show.Step = 1; PB_Show.Value = 0; PB_Show.Maximum = Convert.ToInt32(ncchSize); }
-
-            using FileStream inputFileStream = new(NCSD_PATH, FileMode.Open, FileAccess.Read),
-                outputFileStream = new(outputFile, FileMode.Append, FileAccess.Write);
-            inputFileStream.Seek(0x4000, SeekOrigin.Begin);
-            for (int i = 0; i < ncchSize; i++)
-            {
-                inputFileStream.Read(buffer, 0, buffer.Length);
-                outputFileStream.Write(buffer, 0, buffer.Length);
-                if (PB_Show.InvokeRequired)
-                {
-                    PB_Show.Invoke((MethodInvoker)PB_Show.PerformStep);
-                }
-                else { PB_Show.PerformStep(); }
-            }
-
-            return outputFile;
+            GameExtractor.Extract3ds(NCSD_PATH, outputDirectory, TB_Progress, PB_Show);
         }
 
         internal static ulong Align(ulong input, ulong alignsize)

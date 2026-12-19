@@ -51,6 +51,7 @@
             this.Menu_LZ11 = new System.Windows.Forms.ToolStripMenuItem();
             this.Menu_Shuffler = new System.Windows.Forms.ToolStripMenuItem();
             this.Menu_Extract = new System.Windows.Forms.ToolStripMenuItem();
+            this.Menu_Extract_CIA = new System.Windows.Forms.ToolStripMenuItem();
             this.Menu_Extract_CXI = new System.Windows.Forms.ToolStripMenuItem();
             this.Menu_Extract_3DS = new System.Windows.Forms.ToolStripMenuItem();
             this.Menu_Rebuild = new System.Windows.Forms.ToolStripMenuItem();
@@ -326,11 +327,19 @@
             // Menu_Extract
             // 
             this.Menu_Extract.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
+            this.Menu_Extract_CIA,
             this.Menu_Extract_CXI,
             this.Menu_Extract_3DS});
             this.Menu_Extract.Name = "Menu_Extract";
             this.Menu_Extract.Size = new System.Drawing.Size(229, 26);
             this.Menu_Extract.Text = "提取...";
+            // 
+            // Menu_Extract_CIA
+            // 
+            this.Menu_Extract_CIA.Name = "Menu_Extract_CIA";
+            this.Menu_Extract_CIA.Size = new System.Drawing.Size(114, 26);
+            this.Menu_Extract_CIA.Text = ".CIA";
+            this.Menu_Extract_CIA.Click += new System.EventHandler(this.B_ExtractCIA_Click);
             // 
             // Menu_Extract_CXI
             // 
@@ -964,6 +973,7 @@
         private System.Windows.Forms.ToolStripMenuItem randomizationToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem setInt32SeedToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem Menu_Extract;
+        private System.Windows.Forms.ToolStripMenuItem Menu_Extract_CIA;
         private System.Windows.Forms.ToolStripMenuItem Menu_Extract_CXI;
         private System.Windows.Forms.ToolStripMenuItem Menu_Trimmed3DS;
         private System.Windows.Forms.ToolStripMenuItem Menu_Extract_3DS;

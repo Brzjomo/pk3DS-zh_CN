@@ -100,7 +100,7 @@ namespace pk3DS.WinForms
         public static string ExeFSPath;
         public static string ExHeaderPath;
         private static string OfficialBuild = "1040";
-        private static string Version = "80"; //提交计数
+        private static string Version = "81"; //提交计数
         private static bool versionCheckFailed = false;
         private static bool ifVersionChecked = false;
         private static bool ifUpToDate = false;
@@ -2296,6 +2296,8 @@ namespace pk3DS.WinForms
 
         private void B_ExtractCXI_Click(object sender, EventArgs e)
         {
+            if (ThreadActive())
+                return;
             var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_ExtractCXI_Desc, Strings.Main_ExtractCXI_Desc2);
             if (prompt != DialogResult.OK)
                 return;
@@ -2304,9 +2306,8 @@ namespace pk3DS.WinForms
             if (ofd.ShowDialog() != DialogResult.OK)
                 return;
 
-            using var fbd = new FolderBrowserDialog();
-            DialogResult result = fbd.ShowDialog();
-            if (result != DialogResult.OK)
+            using var fbd = new FolderBrowserDialog { Description = Strings.Main_ExtractFolderTitle };
+            if (fbd.ShowDialog() != DialogResult.OK)
                 return;
 
             var inputCXI = ofd.FileName;
@@ -2315,21 +2316,40 @@ namespace pk3DS.WinForms
 
         private void B_Extract3DS_Click(object sender, EventArgs e)
         {
-            var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_Extract3DS_Desc, Strings.Main_Extract3DS_Desc2);
+            if (ThreadActive())
+                return;
+            var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_Extract3DS_Desc, Strings.Main_Extract3DS_Desc2, Strings.Main_ExtractDecryptHint);
             if (prompt != DialogResult.OK)
                 return;
 
-            using var ofd = new OpenFileDialog {Title = Strings.Main_Extract3DS_Title, Filter = "3DS files (*.3ds)|*.3ds"};
+            using var ofd = new OpenFileDialog {Title = Strings.Main_Extract3DS_Title, Filter = "3DS/CCI files (*.3ds;*.cci)|*.3ds;*.cci|All files (*.*)|*.*"};
             if (ofd.ShowDialog() != DialogResult.OK)
                 return;
 
-            using var fbd = new FolderBrowserDialog();
-            DialogResult result = fbd.ShowDialog();
-            if (result != DialogResult.OK)
+            using var fbd = new FolderBrowserDialog { Description = Strings.Main_ExtractFolderTitle };
+            if (fbd.ShowDialog() != DialogResult.OK)
                 return;
 
-            var input3DS = ofd.FileName;
-            ExtractNCSD(input3DS, fbd.SelectedPath);
+            ExtractGame(ofd.FileName, fbd.SelectedPath, false);
+        }
+
+        private void B_ExtractCIA_Click(object sender, EventArgs e)
+        {
+            if (ThreadActive())
+                return;
+            var prompt = WinFormsUtil.Prompt(MessageBoxButtons.OKCancel, Strings.Main_ExtractCIA_Desc, Strings.Main_ExtractCIA_Desc2, Strings.Main_ExtractDecryptHint);
+            if (prompt != DialogResult.OK)
+                return;
+
+            using var ofd = new OpenFileDialog {Title = Strings.Main_ExtractCIA_Title, Filter = "CIA files (*.cia)|*.cia|All files (*.*)|*.*"};
+            if (ofd.ShowDialog() != DialogResult.OK)
+                return;
+
+            using var fbd = new FolderBrowserDialog { Description = Strings.Main_ExtractFolderTitle };
+            if (fbd.ShowDialog() != DialogResult.OK)
+                return;
+
+            ExtractGame(ofd.FileName, fbd.SelectedPath, true);
         }
 
         private void ExtractNCCH(string ncchPath, string outputDirectory)
@@ -2348,18 +2368,41 @@ namespace pk3DS.WinForms
             }).Start();
         }
 
-        private void ExtractNCSD(string ncsdPath, string outputDirectory)
+        // Native CIA / 3DS extraction (no external tools). The output directory is directly loadable
+        // and rebuildable by pk3DS (ExtractedRomFS, ExtractedExeFS, DecryptedExHeader.bin, ...).
+        private void ExtractGame(string inputPath, string outputDirectory, bool isCia)
         {
-            if (!File.Exists(ncsdPath))
+            if (!File.Exists(inputPath))
                 return;
 
-            NCSD ncsd = new NCSD();
             new Thread(() =>
             {
                 Interlocked.Increment(ref threads);
-                ncsd.ExtractFilesFromNCSD(ncsdPath, outputDirectory, RTB_Status, pBar1);
+                bool success = false;
+                string error = null;
+                try
+                {
+                    success = isCia
+                        ? GameExtractor.ExtractCia(inputPath, outputDirectory, RTB_Status, pBar1)
+                        : GameExtractor.Extract3ds(inputPath, outputDirectory, RTB_Status, pBar1);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
                 Interlocked.Decrement(ref threads);
-                WinFormsUtil.Alert(Strings.Main_ExtractionComplete);
+
+                Invoke((Action)(() =>
+                {
+                    if (!success)
+                    {
+                        WinFormsUtil.Error(Strings.Main_ExtractFailed, error ?? string.Empty);
+                        ResetStatus();
+                        return;
+                    }
+                    if (WinFormsUtil.Prompt(MessageBoxButtons.YesNo, Strings.Main_ExtractLoadPrompt) == DialogResult.Yes)
+                        OpenQuick(outputDirectory);
+                }));
             }).Start();
         }
 

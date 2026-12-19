@@ -54,6 +54,13 @@ public static class Strings
     public static string Main_Extract3DS_Title       => Get("Main.Extract3DS_Title", "选择3DS文件");
     public static string Main_Extract3DS_Desc        => Get("Main.Extract3DS_Desc", "提取 3DS 文件需要数 GB 的磁盘空间，并且需要一些时间才能完成。");
     public static string Main_Extract3DS_Desc2       => Get("Main.Extract3DS_Desc2", "如果你想继续，请按\"确定\"选择你的3DS文件，然后再选择输出目录。为获得最佳效果，请确保输出目录为空。");
+    public static string Main_ExtractCIA_Title       => Get("Main.ExtractCIA_Title", "选择CIA文件");
+    public static string Main_ExtractCIA_Desc        => Get("Main.ExtractCIA_Desc", "提取 CIA 文件需要数 GB 的磁盘空间，并且需要一些时间才能完成。");
+    public static string Main_ExtractCIA_Desc2       => Get("Main.ExtractCIA_Desc2", "如果你想继续，请按\"确定\"选择你的CIA文件，然后再选择输出目录。为获得最佳效果，请确保输出目录为空。");
+    public static string Main_ExtractDecryptHint     => Get("Main.ExtractDecryptHint", "仅支持已解密的 CIA / 3DS(.cci) 文件（如 Batch CIA 3DS Decryptor 的输出）；零售加密文件请先解密。");
+    public static string Main_ExtractFolderTitle     => Get("Main.ExtractFolderTitle", "选择输出目录");
+    public static string Main_ExtractLoadPrompt      => Get("Main.ExtractLoadPrompt", "提取完成! 是否立即载入该目录？");
+    public static string Main_ExtractFailed          => Get("Main.ExtractFailed", "提取失败");
     public static string Main_Status_ExeFSNoRomFS    => Get("Main.Status_ExeFSNoRomFS", "ExeFS 已加载 - 无RomFS");
     public static string Main_Status_NoGame          => Get("Main.Status_NoGame", "未加载游戏");
 

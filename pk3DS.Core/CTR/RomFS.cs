@@ -64,39 +64,124 @@ namespace pk3DS.Core.CTR
 
         public void ExtractRomFS(string outputDirectory, RichTextBox TB_Progress = null, ProgressBar PB_Show = null)
         {
-            byte[] ivfcHeaderBytes = new byte[0x5C];
-            using (FileStream file = new FileStream(FileName, FileMode.Open, FileAccess.Read))
+            using FileStream file = new FileStream(FileName, FileMode.Open, FileAccess.Read, FileShare.Read, 0x100000);
+            long length = file.Length;
+            int ReadAt(long offset, byte[] buffer, int count)
             {
-                file.Read(ivfcHeaderBytes, 0, ivfcHeaderBytes.Length);
+                if (offset < 0 || offset >= length) return 0;
+                int want = (int)Math.Min(count, length - offset);
+                file.Seek(offset, SeekOrigin.Begin);
+                int total = 0;
+                while (total < want)
+                {
+                    int n = file.Read(buffer, total, want - total);
+                    if (n <= 0) break;
+                    total += n;
+                }
+                return total;
             }
+            ExtractRomFSFromSource(ReadAt, length, outputDirectory, TB_Progress, PB_Show);
+        }
+
+        /// <summary>
+        /// Extracts a RomFS image from an arbitrary random-access byte source (for example a slice of a
+        /// CIA/3DS container, optionally decrypted on the fly) into <paramref name="outputDirectory"/>.
+        /// </summary>
+        internal static void ExtractRomFSFromSource(Func<long, byte[], int, int> readAt, long sourceLength, string outputDirectory, RichTextBox TB_Progress = null, ProgressBar PB_Show = null)
+        {
+            byte[] ivfcHeaderBytes = new byte[0x5C];
+            if (readAt(0, ivfcHeaderBytes, ivfcHeaderBytes.Length) != ivfcHeaderBytes.Length)
+                throw new InvalidDataException("RomFS header is truncated.");
             IVFCInfo ivfc = GetIVFCInfoFromBytes(ivfcHeaderBytes);
 
-            ulong romfsDataOffset = Align(ivfc.Levels[0].HashOffset + ivfc.MasterHashSize, ivfc.Levels[2].BlockSize);
+            // 3dstool layout: [IVFC header 0x5C padded to 0x20][top-level hash data][RomFS data aligned to block size]
+            ulong romfsDataOffset = Align(0x60 + ivfc.MasterHashSize, ivfc.Levels[2].BlockSize);
             byte[] romfsInfoHeaderBytes = new byte[0x28];
-            using (FileStream file = new FileStream(FileName, FileMode.Open, FileAccess.Read))
-            {
-                file.Seek(Convert.ToInt64(romfsDataOffset), SeekOrigin.Begin);
-                file.Read(romfsInfoHeaderBytes, 0, romfsInfoHeaderBytes.Length);
-            }
+            if (readAt((long)romfsDataOffset, romfsInfoHeaderBytes, romfsInfoHeaderBytes.Length) != romfsInfoHeaderBytes.Length)
+                throw new InvalidDataException("RomFS metadata header is truncated.");
             Romfs_InfoHeader infoHeader = GetRomfsInfoHeaderFromBytes(romfsInfoHeaderBytes, Convert.ToUInt32(romfsDataOffset));
 
             byte[] directoryMetadataBlock = new byte[infoHeader.Sections[1].Size];
             byte[] fileMetadataBlock = new byte[infoHeader.Sections[3].Size];
-            using (FileStream file = new FileStream(FileName, FileMode.Open, FileAccess.Read))
-            {
-                file.Seek(Convert.ToInt64(infoHeader.Sections[1].Offset), SeekOrigin.Begin);
-                file.Read(directoryMetadataBlock, 0, directoryMetadataBlock.Length);
+            if (readAt(infoHeader.Sections[1].Offset, directoryMetadataBlock, directoryMetadataBlock.Length) != directoryMetadataBlock.Length)
+                throw new InvalidDataException("RomFS directory metadata is truncated.");
+            if (readAt(infoHeader.Sections[3].Offset, fileMetadataBlock, fileMetadataBlock.Length) != fileMetadataBlock.Length)
+                throw new InvalidDataException("RomFS file metadata is truncated.");
 
-                file.Seek(Convert.ToInt64(infoHeader.Sections[3].Offset), SeekOrigin.Begin);
-                file.Read(fileMetadataBlock, 0, fileMetadataBlock.Length);
+            Directory.CreateDirectory(outputDirectory);
+            var state = new ExtractState { ReadAt = readAt, TB = TB_Progress, PB = PB_Show };
+            state.VisitDirectory(0, outputDirectory, directoryMetadataBlock, fileMetadataBlock, infoHeader.DataOffset);
+        }
+
+        private sealed class ExtractState
+        {
+            public Func<long, byte[], int, int> ReadAt;
+            public RichTextBox TB;
+            public ProgressBar PB;
+            private int FilesWritten;
+
+            public void VisitDirectory(uint directoryOffset, string rootPath, byte[] directoryMetadataBlock, byte[] fileMetadataBlock, ulong dataOffset)
+            {
+                Romfs_DirEntry entry = GetDirEntryFromMetadataBytes(directoryMetadataBlock, Convert.ToInt32(directoryOffset));
+
+                string currentPath = Path.Combine(rootPath, entry.Name);
+                Directory.CreateDirectory(currentPath);
+
+                if (entry.FileOffset != 0xFFFFFFFF)
+                    VisitFile(entry.FileOffset, currentPath, fileMetadataBlock, dataOffset);
+                if (entry.ChildOffset != 0xFFFFFFFF)
+                    VisitDirectory(entry.ChildOffset, currentPath, directoryMetadataBlock, fileMetadataBlock, dataOffset);
+                if (entry.SiblingOffset != 0xFFFFFFFF)
+                    VisitDirectory(entry.SiblingOffset, rootPath, directoryMetadataBlock, fileMetadataBlock, dataOffset);
             }
 
-            if (!Directory.Exists(outputDirectory))
+            private void VisitFile(uint fileOffset, string rootPath, byte[] fileMetadataBlock, ulong dataOffset)
             {
-                Directory.CreateDirectory(outputDirectory);
+                Romfs_FileEntry entry = GetFileEntryFromMetadataBytes(fileMetadataBlock, Convert.ToInt32(fileOffset));
+                string currentPath = Path.Combine(rootPath, entry.Name);
+                if (FilesWritten++ % 100 == 0)
+                    UpdateTB_Progress($"Extracting {currentPath} from romfs", TB);
+                ExtractFile(entry, currentPath, dataOffset);
+
+                if (entry.SiblingOffset != 0xFFFFFFFF)
+                    VisitFile(entry.SiblingOffset, rootPath, fileMetadataBlock, dataOffset);
             }
 
-            VisitDirectory(0, outputDirectory, directoryMetadataBlock, fileMetadataBlock, infoHeader.DataOffset, TB_Progress, PB_Show);
+            private void ExtractFile(Romfs_FileEntry entry, string path, ulong dataOffset)
+            {
+                long offset = (long)(dataOffset + entry.DataOffset);
+                long remaining = (long)entry.DataSize;
+                byte[] buffer = new byte[0x20000];
+                using FileStream outputFileStream = new(path, FileMode.Create, FileAccess.Write, FileShare.None, 0x10000);
+                if (PB != null)
+                {
+                    try
+                    {
+                        int max = (int)Math.Min(int.MaxValue, remaining / 0x400000);
+                        void SetProgress() { PB.Minimum = 0; PB.Step = 1; PB.Value = 0; PB.Maximum = max; }
+                        if (PB.InvokeRequired) PB.Invoke((MethodInvoker)SetProgress); else SetProgress();
+                    }
+                    catch { }
+                }
+                while (remaining > 0)
+                {
+                    int want = (int)Math.Min(buffer.Length, remaining);
+                    int got = ReadAt(offset, buffer, want);
+                    if (got <= 0)
+                        throw new EndOfStreamException($"RomFS file '{entry.Name}' is truncated.");
+                    outputFileStream.Write(buffer, 0, got);
+                    offset += got;
+                    remaining -= got;
+                    if (PB != null)
+                    {
+                        try
+                        {
+                            if (PB.InvokeRequired) PB.Invoke((MethodInvoker)PB.PerformStep); else PB.PerformStep();
+                        }
+                        catch { }
+                    }
+                }
+            }
         }
 
         private static IVFCInfo GetIVFCInfoFromBytes(byte[] headerBytes)
@@ -140,55 +225,6 @@ namespace pk3DS.Core.CTR
             return infoHeader;
         }
 
-        private void VisitDirectory(
-            uint directoryOffset,
-            string rootPath,
-            byte[] directoryMetadataBlock,
-            byte[] fileMetadataBlock,
-            ulong dataOffset,
-            RichTextBox TB_Progress = null,
-            ProgressBar PB_Show = null)
-        {
-            Romfs_DirEntry entry = GetDirEntryFromMetadataBytes(directoryMetadataBlock, Convert.ToInt32(directoryOffset));
-
-            string currentPath = Path.Combine(rootPath, entry.Name);
-            Directory.CreateDirectory(currentPath);
-
-            if (entry.FileOffset != 0xFFFFFFFF)
-            {
-                VisitFile(entry.FileOffset, currentPath, fileMetadataBlock, dataOffset, TB_Progress, PB_Show);
-            }
-
-            if (entry.ChildOffset != 0xFFFFFFFF)
-            {
-                VisitDirectory(entry.ChildOffset, currentPath, directoryMetadataBlock, fileMetadataBlock, dataOffset, TB_Progress, PB_Show);
-            }
-
-            if (entry.SiblingOffset != 0xFFFFFFFF)
-            {
-                VisitDirectory(entry.SiblingOffset, rootPath, directoryMetadataBlock, fileMetadataBlock, dataOffset, TB_Progress, PB_Show);
-            }
-        }
-
-        private void VisitFile(
-            uint fileOffset,
-            string rootPath,
-            byte[] fileMetadataBlock,
-            ulong dataOffset,
-            RichTextBox TB_Progress = null,
-            ProgressBar PB_Show = null)
-        {
-            Romfs_FileEntry entry = GetFileEntryFromMetadataBytes(fileMetadataBlock, Convert.ToInt32(fileOffset));
-            string currentPath = Path.Combine(rootPath, entry.Name);
-            UpdateTB_Progress($"Extracting {currentPath} from romfs", TB_Progress);
-            ExtractFileFromRomFS(entry, currentPath, dataOffset, PB_Show);
-
-            if (entry.SiblingOffset != 0xFFFFFFFF)
-            {
-                VisitFile(entry.SiblingOffset, rootPath, fileMetadataBlock, dataOffset, TB_Progress, PB_Show);
-            }
-        }
-
         private static Romfs_DirEntry GetDirEntryFromMetadataBytes(byte[] directoryMetadataBlock, int directoryOffset)
         {
             Romfs_DirEntry entry = new Romfs_DirEntry
@@ -227,36 +263,6 @@ namespace pk3DS.Core.CTR
                 entry.Name = Encoding.Unicode.GetString(fileNameBytes);
             }
             return entry;
-        }
-
-        private void ExtractFileFromRomFS(Romfs_FileEntry entry, string path, ulong dataOffset, ProgressBar PB_Show = null)
-        {
-            ulong offsetInRomFS = dataOffset + entry.DataOffset;
-            byte[] buffer = new byte[0x2000];
-
-            using FileStream romfsFileStream = new(FileName, FileMode.Open, FileAccess.Read),
-                outputFileStream = new(path, FileMode.Append, FileAccess.Write);
-            romfsFileStream.Seek(Convert.ToInt64(offsetInRomFS), SeekOrigin.Begin);
-            int remainingSize = Convert.ToInt32(entry.DataSize);
-            var max = remainingSize / buffer.Length;
-            if (PB_Show.InvokeRequired)
-            {
-                PB_Show.Invoke((MethodInvoker)delegate { PB_Show.Minimum = 0; PB_Show.Step = 1; PB_Show.Value = 0; PB_Show.Maximum = max; });
-            }
-            else { PB_Show.Minimum = 0; PB_Show.Step = 1; PB_Show.Value = 0; PB_Show.Maximum = max; }
-
-            while (remainingSize > 0)
-            {
-                int sizeToReadWrite = buffer.Length > remainingSize ? remainingSize : buffer.Length;
-                romfsFileStream.Read(buffer, 0, sizeToReadWrite);
-                outputFileStream.Write(buffer, 0, sizeToReadWrite);
-                remainingSize -= sizeToReadWrite;
-                if (PB_Show.InvokeRequired)
-                {
-                    PB_Show.Invoke((MethodInvoker)PB_Show.PerformStep);
-                }
-                else { PB_Show.PerformStep(); }
-            }
         }
 
         public static void BuildRomFS(string infile, string outfile, RichTextBox TB_Progress = null, ProgressBar PB_Show = null)
@@ -495,17 +501,23 @@ namespace pk3DS.Core.CTR
 
         internal static void UpdateTB_Progress(string text, RichTextBox TB_Progress = null)
         {
-            if (TB_Progress.InvokeRequired)
+            if (TB_Progress == null)
+                return;
+            try
             {
-                TB_Progress.Invoke((MethodInvoker)delegate
+                if (TB_Progress.InvokeRequired)
+                {
+                    TB_Progress.Invoke((MethodInvoker)delegate
+                    {
+                        TB_Progress.Text += text + Environment.NewLine;
+                    });
+                }
+                else
                 {
                     TB_Progress.Text += text + Environment.NewLine;
-                });
+                }
             }
-            else
-            {
-                TB_Progress.Text += text + Environment.NewLine;
-            }
+            catch { }
         }
 
         internal static void BuildRomFSHeader(MemoryStream romfs_stream, RomfsFile[] Entries, string DIR)

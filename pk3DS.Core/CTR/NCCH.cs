@@ -166,8 +166,9 @@ namespace pk3DS.Core.CTR
         {
             string exheaderpath = Path.Combine(outputDirectory, "exheader.bin");
             UpdateTB(TB_Progress, "Extracting exheader.bin from CXI...");
-            // ExheaderSize is in media units; includes both extended header (0x400) and access descriptor (0x400).
-            byte[] exheaderbytes = new byte[Header.ExheaderSize * MEDIA_UNIT_SIZE];
+            // The extended header (0x400) + access descriptor (0x400) is always 0x800 bytes.
+            // (The ExheaderSize field itself stores 0x400 in bytes; older pk3DS headers stored 4 media units.)
+            byte[] exheaderbytes = new byte[0x800];
 
             using (FileStream fs = new FileStream(NCCH_PATH, FileMode.Open, FileAccess.Read))
             {
