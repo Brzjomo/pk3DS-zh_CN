@@ -1956,11 +1956,8 @@ namespace pk3DS.WinForms
 
         private void L_GARCInfo_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
 
             string s = Strings.Main_GameVersion + Config.Version + Environment.NewLine;
             s = Config.Files.Select(file => file.Name).Aggregate(s, (current, t) => current + string.Format(Environment.NewLine + "{0} - {1}", t, Config.GetGARCFileName(t)));
@@ -1975,8 +1972,8 @@ namespace pk3DS.WinForms
 
         private void Menu_BackupCreate_Click(object sender, EventArgs e)
         {
-            if (Config == null)
-            { WinFormsUtil.Alert(Strings.Main_OpenROMFirst); return; }
+            if (!EnsureRomFS())
+                return;
 
             try
             {
@@ -1991,8 +1988,8 @@ namespace pk3DS.WinForms
 
         private void Menu_RestoreBackup_Click(object sender, EventArgs e)
         {
-            if (Config == null)
-            { WinFormsUtil.Alert(Strings.Main_OpenROMFirst); return; }
+            if (!EnsureRomFS())
+                return;
 
             if (!GameBackup.BackupExists(Config))
             { WinFormsUtil.Alert(Strings.Backup_NotFound); return; }
@@ -2029,6 +2026,8 @@ namespace pk3DS.WinForms
         {
             if (!Tab_RomFS.Enabled || Config == null)
                 return;
+            if (!EnsureRomFS(false))
+                return;
             if ((Config.XY || Config.ORAS) && Language > 7)
             {
                 WinFormsUtil.Alert(Strings.Alert_LanguageNotAvailable);
@@ -2039,7 +2038,7 @@ namespace pk3DS.WinForms
             }
 
             UpdateProgramTitle();
-            Config.InitializeGameText();
+            RunGameAction(Config.InitializeGameText);
             Properties.Settings.Default.Language = Language;
             Properties.Settings.Default.Save();
         }
@@ -2055,6 +2054,9 @@ namespace pk3DS.WinForms
             if (!Tab_RomFS.Enabled || Config == null)
                 return;
 
+            if (!EnsureRomFS(false))
+                return;
+
             if ((Config.XY || Config.ORAS) && Language > 7)
             {
                 WinFormsUtil.Alert(Strings.Alert_LanguageNotAvailable);
@@ -2065,7 +2067,7 @@ namespace pk3DS.WinForms
             }
 
             UpdateProgramTitle();
-            Config.InitializeGameText();
+            RunGameAction(Config.InitializeGameText);
             Properties.Settings.Default.Language = Language;
             Properties.Settings.Default.Save();
         }
@@ -2079,10 +2081,17 @@ namespace pk3DS.WinForms
         {
             if (Config == null)
                 return;
-            var g = Config.GARCGameText;
-            string[][] files = Config.GameTextStrings;
-            g.Files = files.Select(x => TextFile.GetBytes(Config, x)).ToArray();
-            g.Save();
+            try
+            {
+                var g = Config.GARCGameText;
+                string[][] files = Config.GameTextStrings;
+                g.Files = files.Select(x => TextFile.GetBytes(Config, x)).ToArray();
+                g.Save();
+            }
+            catch (Exception ex) when (IsFileAccessException(ex))
+            {
+                HandleGameDataAccessException(ex);
+            }
 
             // Save global settings before writing to disk
             RandSettings.SetGlobal("ifFixChineseDisplay", ifFixChineseDisplay ? "true" : "false");
@@ -2116,7 +2125,10 @@ namespace pk3DS.WinForms
             catch (Exception ex)
             {
                 WinFormsUtil.Error(string.Format(Strings.Main_CannotOpenPath, path), ex.Message);
-                ResetStatus();
+                if (GetMissingGameDirectory() != null)
+                    ResetLoadedGame();
+                else
+                    ResetStatus();
             }
         }
 
@@ -2198,6 +2210,10 @@ namespace pk3DS.WinForms
 
         private void OpenDirectory(string path)
         {
+            // If the previously loaded game directory was deleted or moved, drop the stale state first.
+            if (Config != null && !Directory.Exists(RomFSPath ?? string.Empty))
+                ResetLoadedGame();
+
             ChangeLanguage();
 
             if (!Directory.Exists(path))
@@ -2264,7 +2280,7 @@ namespace pk3DS.WinForms
                 catch (Exception ex)
                 {
                     WinFormsUtil.Error(Strings.Main_CannotLoadRomFS, ex.Message);
-                    ResetStatus();
+                    ResetLoadedGame();
                     return;
                 }
             }
@@ -2601,7 +2617,7 @@ namespace pk3DS.WinForms
         {
             if (ThreadActive())
                 return;
-            if (RomFSPath == null)
+            if (!EnsureRomFS(false))
                 return;
             if (WinFormsUtil.Prompt(MessageBoxButtons.YesNo, Strings.Main_RebuildRomFS) != DialogResult.Yes)
                 return;
@@ -2615,56 +2631,57 @@ namespace pk3DS.WinForms
 
             if (sfd.ShowDialog() == DialogResult.OK)
             {
-                new Thread(() =>
+                string romFSPath = RomFSPath;
+                StartGameThread(() =>
                 {
                     UpdateStatus(Environment.NewLine + Strings.Main_Status_Building);
 
                     Interlocked.Increment(ref threads);
-                    RomFS.BuildRomFS(RomFSPath, sfd.FileName, RTB_Status, pBar1);
-                    Interlocked.Decrement(ref threads);
+                    try
+                    {
+                        RomFS.BuildRomFS(romFSPath, sfd.FileName, RTB_Status, pBar1);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref threads);
+                    }
 
                     UpdateStatus(Strings.Main_Status_Saved + Environment.NewLine);
                     WinFormsUtil.Alert(Strings.Main_WrittenRomFS, sfd.FileName);
-                }).Start();
+                });
             }
         }
 
         private void B_GameText_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GARCGameText;
                 string[][] files = Config.GameTextStrings;
                 Invoke((Action)(() => new TextEditor(files, "gametext").ShowDialog()));
                 g.Files = TryWriteText(files, g);
                 g.Save();
-            }).Start();
+            });
         }
 
         private void B_StoryText_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GetGARCData("storytext");
                 string[][] files = g.Files.Select(file => new TextFile(Config, file).Lines).ToArray();
                 Invoke((Action)(() => new TextEditor(files, "storytext").ShowDialog()));
                 g.Files = TryWriteText(files, g);
                 g.Save();
-            }).Start();
+            });
         }
 
         private static byte[][] TryWriteText(string[][] files, GARCFile g)
@@ -2714,11 +2731,8 @@ namespace pk3DS.WinForms
 
         private void B_Maison_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             DialogResult dr;
@@ -2736,7 +2750,7 @@ namespace pk3DS.WinForms
             if (dr == DialogResult.Cancel)
                 return;
 
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 bool super = dr == DialogResult.Yes;
                 string c = super ? "S" : "N";
@@ -2757,19 +2771,16 @@ namespace pk3DS.WinForms
                 trpoke.Files = trp;
                 trdata.Save();
                 trpoke.Save();
-            }).Start();
+            });
         }
 
         private void B_Personal_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 byte[][] d = Config.GARCPersonal.Files;
                 switch (Config.Generation)
@@ -2788,19 +2799,16 @@ namespace pk3DS.WinForms
                 Config.GARCPersonal.Files = d;
                 Config.GARCPersonal.Save();
                 Config.InitializePersonal();
-            }).Start();
+            });
         }
 
         private void B_Trainer_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var trclass = Config.GetGARCData("trclass");
                 var trdata = Config.GetGARCData("trdata");
@@ -2824,19 +2832,16 @@ namespace pk3DS.WinForms
                 trclass.Save();
                 trdata.Save();
                 trpoke.Save();
-            }).Start();
+            });
         }
 
         private void B_Wild_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 string[] files;
                 Action action;
@@ -2851,45 +2856,53 @@ namespace pk3DS.WinForms
                         else return;
 
                         Invoke((MethodInvoker)delegate { Enabled = false; });
-                        FileGet(files, false);
-                        Invoke(action);
-                        FileSet(files);
-                        Invoke((MethodInvoker)delegate { Enabled = true; });
+                        try
+                        {
+                            FileGet(files, false);
+                            Invoke(action);
+                            FileSet(files);
+                        }
+                        finally
+                        {
+                            Invoke((MethodInvoker)delegate { Enabled = true; });
+                        }
                         break;
                     case 7:
                         Invoke((MethodInvoker)delegate { Enabled = false; });
                         Interlocked.Increment(ref threads);
+                        try
+                        {
+                            files = new [] { "encdata", "zonedata", "worlddata" };
+                            UpdateStatus(string.Format(Strings.Main_GARC_Get, files[0]));
+                            var ed = Config.GetlzGARCData(files[0]);
+                            UpdateStatus(string.Format(Strings.Main_GARC_Get, files[1]));
+                            var zd = Config.GetlzGARCData(files[1]);
+                            UpdateStatus(string.Format(Strings.Main_GARC_Get, files[2]));
+                            var wd = Config.GetlzGARCData(files[2]);
+                            UpdateStatus(Strings.Main_RunningSMWE);
+                            action = () => new SMWE(ed, zd, wd).ShowDialog();
+                            Invoke(action);
 
-                        files = new [] { "encdata", "zonedata", "worlddata" };
-                        UpdateStatus(string.Format(Strings.Main_GARC_Get, files[0]));
-                        var ed = Config.GetlzGARCData(files[0]);
-                        UpdateStatus(string.Format(Strings.Main_GARC_Get, files[1]));
-                        var zd = Config.GetlzGARCData(files[1]);
-                        UpdateStatus(string.Format(Strings.Main_GARC_Get, files[2]));
-                        var wd = Config.GetlzGARCData(files[2]);
-                        UpdateStatus(Strings.Main_RunningSMWE);
-                        action = () => new SMWE(ed, zd, wd).ShowDialog();
-                        Invoke(action);
-
-                        UpdateStatus(string.Format(Strings.Main_GARC_Mod, files[0]));
-                        ed.Save();
-                        ResetStatus();
-                        Interlocked.Decrement(ref threads);
-                        Invoke((MethodInvoker)delegate { Enabled = true; });
+                            UpdateStatus(string.Format(Strings.Main_GARC_Mod, files[0]));
+                            ed.Save();
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref threads);
+                            ResetStatus();
+                            Invoke((MethodInvoker)delegate { Enabled = true; });
+                        }
                         break;
                     default:
                         return;
                 }
-            }).Start();
+            });
         }
 
         private void B_OWSE_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             if (DialogResult.Yes != WinFormsUtil.Prompt(MessageBoxButtons.YesNo, Strings.Main_ScriptEditorWarning, Strings.Main_ContinuePrompt))
@@ -2907,71 +2920,74 @@ namespace pk3DS.WinForms
 
         private void RunOWSE6()
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             Enabled = false;
-            new Thread(() =>
+            StartGameThread(() =>
             {
-                bool reload = ModifierKeys == Keys.Control || ModifierKeys == (Keys.Alt | Keys.Control);
-                string[] files = {"encdata", "storytext", "mapGR", "mapMatrix"};
-                if (reload || files.Sum(t => Directory.Exists(t) ? 0 : 1) != 0) // Dev bypass if all exist already
-                    FileGet(files, false);
-
-                // Don't set any data back. Just view.
+                try
                 {
-                    var g = Config.GetGARCData("storytext");
-                    string[][] tfiles = g.Files.Select(file => new TextFile(Config, file).Lines).ToArray();
-                    Invoke((Action)(() => new OWSE().Show()));
-                    Invoke((Action)(() => new TextEditor(tfiles, "storytext").Show()));
-                    while (Application.OpenForms.Count > 1)
-                        Thread.Sleep(200);
+                    bool reload = ModifierKeys == Keys.Control || ModifierKeys == (Keys.Alt | Keys.Control);
+                    string[] files = {"encdata", "storytext", "mapGR", "mapMatrix"};
+                    if (reload || files.Sum(t => Directory.Exists(t) ? 0 : 1) != 0) // Dev bypass if all exist already
+                        FileGet(files, false);
+
+                    // Don't set any data back. Just view.
+                    {
+                        var g = Config.GetGARCData("storytext");
+                        string[][] tfiles = g.Files.Select(file => new TextFile(Config, file).Lines).ToArray();
+                        Invoke((Action)(() => new OWSE().Show()));
+                        Invoke((Action)(() => new TextEditor(tfiles, "storytext").Show()));
+                        while (Application.OpenForms.Count > 1)
+                            Thread.Sleep(200);
+                    }
+                    FileSet(files);
                 }
-                Invoke((MethodInvoker) delegate { Enabled = true; });
-                FileSet(files);
-            }).Start();
+                finally
+                {
+                    Invoke((MethodInvoker)delegate { Enabled = true; });
+                }
+            });
         }
 
         private void RunOWSE7()
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             Enabled = false;
-            new Thread(() =>
+            StartGameThread(() =>
             {
-                var files = new[] { "encdata", "zonedata", "worlddata" };
-                UpdateStatus(string.Format(Strings.Main_GARC_Get, files[0]));
-                var ed = Config.GetlzGARCData(files[0]);
-                UpdateStatus(string.Format(Strings.Main_GARC_Get, files[1]));
-                var zd = Config.GetlzGARCData(files[1]);
-                UpdateStatus(string.Format(Strings.Main_GARC_Get, files[2]));
-                //var wd = Config.GetlzGARCData(files[2]);
+                try
+                {
+                    var files = new[] { "encdata", "zonedata", "worlddata" };
+                    UpdateStatus(string.Format(Strings.Main_GARC_Get, files[0]));
+                    var ed = Config.GetlzGARCData(files[0]);
+                    UpdateStatus(string.Format(Strings.Main_GARC_Get, files[1]));
+                    var zd = Config.GetlzGARCData(files[1]);
+                    UpdateStatus(string.Format(Strings.Main_GARC_Get, files[2]));
+                    //var wd = Config.GetlzGARCData(files[2]);
 
-                var g = Config.GetGARCData("storytext");
-                string[][] tfiles = g.Files.Select(file => new TextFile(Config, file).Lines).ToArray();
-                Invoke((Action)(() => new TextEditor(tfiles, "storytext").Show()));
-                Invoke((Action)(() => new OWSE7(ed, zd).Show()));
-                while (Application.OpenForms.Count > 1)
-                    Thread.Sleep(200);
-                Invoke((MethodInvoker)delegate { Enabled = true; });
-            }).Start();
+                    var g = Config.GetGARCData("storytext");
+                    string[][] tfiles = g.Files.Select(file => new TextFile(Config, file).Lines).ToArray();
+                    Invoke((Action)(() => new TextEditor(tfiles, "storytext").Show()));
+                    Invoke((Action)(() => new OWSE7(ed, zd).Show()));
+                    while (Application.OpenForms.Count > 1)
+                        Thread.Sleep(200);
+                }
+                finally
+                {
+                    Invoke((MethodInvoker)delegate { Enabled = true; });
+                }
+            });
         }
 
         private void B_Evolution_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GetGARCData("evolution");
                 byte[][] d = g.Files;
@@ -2987,19 +3003,16 @@ namespace pk3DS.WinForms
                 g.Files = d;
                 Config.InitializeEvos();
                 g.Save();
-            }).Start();
+            });
         }
 
         private void B_MegaEvo_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GetGARCData("megaevo");
                 byte[][] d = g.Files;
@@ -3014,19 +3027,16 @@ namespace pk3DS.WinForms
                 }
                 g.Files = d;
                 g.Save();
-            }).Start();
+            });
         }
 
         private void B_Item_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GetGARCData("item");
                 byte[][] d = g.Files;
@@ -3041,19 +3051,16 @@ namespace pk3DS.WinForms
                 }
                 g.Files = d;
                 g.Save();
-            }).Start();
+            });
         }
 
         private void B_Move_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GARCMoves;
                 byte[][] Moves;
@@ -3073,19 +3080,16 @@ namespace pk3DS.WinForms
                 }
                 g.Save();
                 Config.InitializeMoves();
-            }).Start();
+            });
         }
 
         private void B_LevelUp_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 byte[][] d = Config.GARCLearnsets.Files;
                 switch (Config.Generation)
@@ -3100,19 +3104,16 @@ namespace pk3DS.WinForms
                 Config.GARCLearnsets.Files = d;
                 Config.GARCLearnsets.Save();
                 Config.InitializeLearnset();
-            }).Start();
+            });
         }
 
         private void B_EggMove_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 var g = Config.GetGARCData("eggmove");
                 byte[][] d = g.Files;
@@ -3127,25 +3128,22 @@ namespace pk3DS.WinForms
                 }
                 g.Files = d;
                 g.Save();
-            }).Start();
+            });
         }
 
         private void B_TitleScreen_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 string[] files = { "titlescreen" };
                 FileGet(files); // Compressed files exist, handled in the other form since there's so many
                 Invoke((Action)(() => new TitleScreenEditor6().ShowDialog()));
                 FileSet(files);
-            }).Start();
+            });
         }
         // RomFS File Requesting Method Wrapper
         private void FileGet(string[] files, bool skipDecompression = true, bool skipGet = false)
@@ -3180,7 +3178,7 @@ namespace pk3DS.WinForms
         // ExeFS Subform Items
         private void RebuildExeFS(object sender, EventArgs e)
         {
-            if (ExeFSPath == null)
+            if (!EnsureExeFS(false))
                 return;
             if (WinFormsUtil.Prompt(MessageBoxButtons.YesNo, Strings.Main_RebuildExeFS) != DialogResult.Yes)
                 return;
@@ -3197,121 +3195,119 @@ namespace pk3DS.WinForms
 
             if (sfd.ShowDialog() == DialogResult.OK)
             {
-                new Thread(() =>
+                StartGameThread(() =>
                 {
                     Interlocked.Increment(ref threads);
-                    new BLZCoder(new[] { "-en", files[file] }, pBar1);
-                    WinFormsUtil.Alert(Strings.Alert_Compressed);
-                    ExeFS.PackExeFS(Directory.GetFiles(ExeFSPath), sfd.FileName);
-                    Interlocked.Decrement(ref threads);
-                }).Start();
+                    try
+                    {
+                        new BLZCoder(new[] { "-en", files[file] }, pBar1);
+                        WinFormsUtil.Alert(Strings.Alert_Compressed);
+                        ExeFS.PackExeFS(Directory.GetFiles(ExeFSPath), sfd.FileName);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref threads);
+                    }
+                });
             }
         }
 
         private void B_Pickup_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             switch (Config.Generation)
             {
                 case 6:
-                    if (ExeFSPath != null) new PickupEditor6().Show();
+                    if (EnsureExeFS())
+                        RunGameAction(() => new PickupEditor6().Show());
                     break;
                 case 7:
-                    var pickup = Config.GetlzGARCData("pickup");
-                    Invoke((Action)(() => new PickupEditor7(pickup).ShowDialog()));
+                    RunGameAction(() =>
+                    {
+                        var pickup = Config.GetlzGARCData("pickup");
+                        new PickupEditor7(pickup).ShowDialog();
+                    });
                     break;
             }
         }
 
         private void B_TMHM_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            if (ExeFSPath == null)
+            if (!EnsureExeFS())
                 return;
             switch (Config.Generation)
             {
-                case 6: new TMHMEditor6().Show(); break;
-                case 7: new TMEditor7().Show(); break;
+                case 6: RunGameAction(() => new TMHMEditor6().Show()); break;
+                case 7: RunGameAction(() => new TMEditor7().Show()); break;
             }
         }
 
         private void B_Mart_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             switch (Config.Generation)
             {
                 case 6:
-                    if (ExeFSPath != null) new MartEditor6().Show();
+                    if (EnsureExeFS())
+                        RunGameAction(() => new MartEditor6().Show());
                     break;
 
                 case 7:
                     if (ThreadActive())
                         return;
-                    if (RomFSPath != null) (Config.USUM ? new MartEditor7UU() : (Form)new MartEditor7()).Show();
+                    if (EnsureRomFS())
+                        RunGameAction(() => (Config.USUM ? new MartEditor7UU() : (Form)new MartEditor7()).Show());
                     break;
             }
         }
 
         private void B_MoveTutor_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             switch (Config.Generation)
             {
                 case 6:
-                    if (ExeFSPath != null) new TutorEditor6().Show();
+                    if (EnsureExeFS())
+                        RunGameAction(() => new TutorEditor6().Show());
                     break;
                 case 7:
-                    if (RomFSPath != null) new TutorEditor7().Show();
+                    if (EnsureRomFS())
+                        RunGameAction(() => new TutorEditor7().Show());
                     break;
             }
         }
 
         private void B_OPower_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            if (ExeFSPath != null) new OPower().Show();
+            if (EnsureExeFS())
+                RunGameAction(() => new OPower().Show());
         }
 
         private void B_ShinyRate_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
-            if (ExeFSPath != null) new ShinyRate().ShowDialog();
+            if (EnsureExeFS())
+                RunGameAction(() => new ShinyRate().ShowDialog());
         }
 
         // CRO Subform Items
@@ -3319,27 +3315,31 @@ namespace pk3DS.WinForms
         {
             if (ThreadActive())
                 return;
-            if (RomFSPath == null)
+            if (!EnsureRomFS(false))
                 return;
             if (DialogResult.Yes != WinFormsUtil.Prompt(MessageBoxButtons.YesNo, Strings.Main_CROWarning, Strings.Main_ContinuePrompt))
                 return;
-            new Thread(() =>
+            string romFSPath = RomFSPath;
+            StartGameThread(() =>
             {
                 Interlocked.Increment(ref threads);
-                CRO.E_HashCRR(Path.Combine(RomFSPath, ".crr", "static.crr"), RomFSPath, true, /* true // don't patch crr for now */ false, RTB_Status, pBar1);
-                Interlocked.Decrement(ref threads);
+                try
+                {
+                    CRO.E_HashCRR(Path.Combine(romFSPath, ".crr", "static.crr"), romFSPath, true, /* true // don't patch crr for now */ false, RTB_Status, pBar1);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref threads);
+                }
 
                 WinFormsUtil.Alert(Strings.Main_CROUpdated, Strings.Main_CRO_RSADetail);
-            }).Start();
+            });
         }
 
         private void B_Starter_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             string CRO = Path.Combine(RomFSPath, "DllPoke3Select.cro");
@@ -3359,11 +3359,8 @@ namespace pk3DS.WinForms
 
         private void B_TypeChart_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
 
@@ -3379,18 +3376,22 @@ namespace pk3DS.WinForms
                     new TypeChart6().ShowDialog();
                     break;
                 case 7:
-                    new TypeChart7().ShowDialog();
+                    if (ExeFSPath == null)
+                    {
+                        WinFormsUtil.Alert(Strings.Item_NoExeFS);
+                        return;
+                    }
+                    if (!EnsureExeFS())
+                        return;
+                    RunGameAction(() => new TypeChart7().ShowDialog());
                     break;
             }
         }
 
         private void B_Gift_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
             string CRO = Path.Combine(RomFSPath, "DllField.cro");
@@ -3404,17 +3405,14 @@ namespace pk3DS.WinForms
 
         private void B_Static_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
             if (ThreadActive())
                 return;
 
             if (Config.Generation == 7)
             {
-                new Thread(() =>
+                StartGameThread(() =>
                 {
                     var esg = Config.GetGARCData("encounterstatic");
                     byte[][] es = esg.Files;
@@ -3422,7 +3420,7 @@ namespace pk3DS.WinForms
                     Invoke((Action)(() => new StaticEncounterEditor7(es).ShowDialog()));
                     esg.Files = es;
                     esg.Save();
-                }).Start();
+                });
                 return;
             }
 
@@ -3440,6 +3438,8 @@ namespace pk3DS.WinForms
         {
             if (ThreadActive())
                 return;
+            if (!EnsureBuildReady())
+                return;
 
             SaveFileDialog sfd = new SaveFileDialog
             {
@@ -3449,15 +3449,24 @@ namespace pk3DS.WinForms
             if (sfd.ShowDialog() != DialogResult.OK)
                 return;
             string path = sfd.FileName;
+            string romFSPath = RomFSPath;
+            string exeFSPath = ExeFSPath;
+            string exHeaderPath = ExHeaderPath;
 
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 Interlocked.Increment(ref threads);
-                Exheader exh = new Exheader(ExHeaderPath);
-                CTRUtil.BuildROM(true, "Nintendo", ExeFSPath, RomFSPath, ExHeaderPath, exh.GetSerial(), path,
-                    true, pBar1, RTB_Status);
-                Interlocked.Decrement(ref threads);
-            }).Start();
+                try
+                {
+                    Exheader exh = new Exheader(exHeaderPath);
+                    CTRUtil.BuildROM(true, "Nintendo", exeFSPath, romFSPath, exHeaderPath, exh.GetSerial(), path,
+                        true, pBar1, RTB_Status);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref threads);
+                }
+            });
         }
 
         // 3DS Building
@@ -3465,6 +3474,8 @@ namespace pk3DS.WinForms
         {
             if (ThreadActive())
                 return;
+            if (!EnsureBuildReady())
+                return;
 
             SaveFileDialog sfd = new SaveFileDialog
             {
@@ -3474,23 +3485,34 @@ namespace pk3DS.WinForms
             if (sfd.ShowDialog() != DialogResult.OK)
                 return;
             string path = sfd.FileName;
+            string romFSPath = RomFSPath;
+            string exeFSPath = ExeFSPath;
+            string exHeaderPath = ExHeaderPath;
 
-            new Thread(() =>
+            StartGameThread(() =>
             {
                 Interlocked.Increment(ref threads);
-                Exheader exh = new Exheader(ExHeaderPath);
-                bool success = CTRUtil.BuildROM(true, "Nintendo", ExeFSPath, RomFSPath, ExHeaderPath, exh.GetSerial(), path,
-                    false, pBar1, RTB_Status);
-                if (!success)
-                    WinFormsUtil.Error(Strings.Editor_RebuildFailed, Strings.Editor_RebuildFailedDetail);
-                Interlocked.Decrement(ref threads);
-            }).Start();
+                try
+                {
+                    Exheader exh = new Exheader(exHeaderPath);
+                    bool success = CTRUtil.BuildROM(true, "Nintendo", exeFSPath, romFSPath, exHeaderPath, exh.GetSerial(), path,
+                        false, pBar1, RTB_Status);
+                    if (!success)
+                        WinFormsUtil.Error(Strings.Editor_RebuildFailed, Strings.Editor_RebuildFailedDetail);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref threads);
+                }
+            });
         }
 
         // CIA Building
         private void B_RebuildCIA_Click(object sender, EventArgs e)
         {
             if (ThreadActive())
+                return;
+            if (!EnsureBuildReady())
                 return;
 
             Exheader exh = new Exheader(ExHeaderPath);
@@ -3544,16 +3566,25 @@ namespace pk3DS.WinForms
                     additionalContents = extraContents.ToArray();
             }
 
-            new Thread(() =>
+            string romFSPath = RomFSPath;
+            string exeFSPath = ExeFSPath;
+            string exHeaderPath = ExHeaderPath;
+            StartGameThread(() =>
             {
                 Interlocked.Increment(ref threads);
-                bool success = CTRUtil.BuildCIA("Nintendo", ExeFSPath, RomFSPath, ExHeaderPath, serial, path,
-                    pBar1, RTB_Status, decrypted: true, titleIdOverride: titleIdOverride,
-                    additionalContents: additionalContents);
-                if (!success)
-                    WinFormsUtil.Error(Strings.Editor_RebuildFailed, Strings.Editor_RebuildFailedDetail);
-                Interlocked.Decrement(ref threads);
-            }).Start();
+                try
+                {
+                    bool success = CTRUtil.BuildCIA("Nintendo", exeFSPath, romFSPath, exHeaderPath, serial, path,
+                        pBar1, RTB_Status, decrypted: true, titleIdOverride: titleIdOverride,
+                        additionalContents: additionalContents);
+                    if (!success)
+                        WinFormsUtil.Error(Strings.Editor_RebuildFailed, Strings.Editor_RebuildFailedDetail);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref threads);
+                }
+            });
         }
 
         // Extra Tools
@@ -3564,6 +3595,8 @@ namespace pk3DS.WinForms
 
         private void B_Patch_Click(object sender, EventArgs e)
         {
+            if (!EnsureRomFS(false))
+                return;
             new Patch().ShowDialog();
         }
 
@@ -3621,16 +3654,17 @@ namespace pk3DS.WinForms
 
         private void Menu_SMDH_Click(object sender, EventArgs e)
         {
-            if (RomFSPath == null)
-            {
-                WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+            if (!EnsureRomFS())
                 return;
-            }
+            if (ExeFSPath != null && !EnsureExeFS())
+                return;
             new Icon().ShowDialog();
         }
 
         private void Menu_Shuffler_Click(object sender, EventArgs e)
         {
+            if (!EnsureRomFS(false))
+                return;
             new Shuffler().ShowDialog();
         }
 
@@ -3736,6 +3770,222 @@ namespace pk3DS.WinForms
                 }
             }
             catch { }
+        }
+
+        // Game directory availability / recovery helpers
+
+        private bool EnsureRomFS(bool notifyIfNotLoaded = true)
+        {
+            if (RomFSPath == null)
+            {
+                if (notifyIfNotLoaded)
+                    WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+                return false;
+            }
+            if (!Directory.Exists(RomFSPath))
+            {
+                HandleMissingGameDirectory(RomFSPath);
+                return false;
+            }
+            return true;
+        }
+
+        private bool EnsureExeFS(bool notifyIfNotLoaded = false)
+        {
+            if (ExeFSPath == null)
+            {
+                if (notifyIfNotLoaded)
+                    WinFormsUtil.Alert(Strings.Main_OpenROMFirst);
+                return false;
+            }
+            if (!Directory.Exists(ExeFSPath))
+            {
+                HandleMissingGameDirectory(ExeFSPath);
+                return false;
+            }
+            return true;
+        }
+
+        private string GetMissingGameDirectory()
+        {
+            if (RomFSPath != null && !Directory.Exists(RomFSPath))
+                return RomFSPath;
+            if (ExeFSPath != null && !Directory.Exists(ExeFSPath))
+                return ExeFSPath;
+            return null;
+        }
+
+        private static bool IsFileAccessException(Exception ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                if (e is IOException || e is UnauthorizedAccessException)
+                    return true;
+            }
+            return false;
+        }
+
+        private static Exception UnwrapException(Exception ex)
+        {
+            while (ex is TargetInvocationException && ex.InnerException != null)
+                ex = ex.InnerException;
+            return ex;
+        }
+
+        private void HandleGameDataAccessException(Exception ex)
+        {
+            var missing = GetMissingGameDirectory();
+            if (missing != null)
+            {
+                HandleMissingGameDirectory(missing);
+                return;
+            }
+
+            var reason = UnwrapException(ex).Message;
+            void Report()
+            {
+                ResetStatus();
+                WinFormsUtil.Error(Strings.Main_FileAccessError, reason);
+            }
+
+            if (IsDisposed || Disposing)
+                return;
+            if (InvokeRequired)
+                Invoke((Action)Report);
+            else
+                Report();
+        }
+
+        private void HandleMissingGameDirectory(string path)
+        {
+            void Handle()
+            {
+                // Multiple pending worker operations may fail together; only notify once.
+                if (Config == null && RomFSPath == null && ExeFSPath == null)
+                    return;
+
+                var missing = path ?? RomFSPath ?? ExeFSPath ?? string.Empty;
+                ResetLoadedGame();
+                WinFormsUtil.Error(Strings.Main_GameDirectoryMissing, missing, Strings.Main_GameDirectoryMissingHint);
+            }
+
+            if (IsDisposed || Disposing)
+                return;
+            if (InvokeRequired)
+                Invoke((Action)Handle);
+            else
+                Handle();
+        }
+
+        private void ResetLoadedGame()
+        {
+            Config = null;
+            RomFSPath = null;
+            ExeFSPath = null;
+            ExHeaderPath = null;
+            SMDH = null;
+            HANSgameID = 0;
+
+            Tab_RomFS.Enabled = false;
+            Tab_ExeFS.Enabled = false;
+            Tab_CRO.Enabled = false;
+            Menu_BackupCreate.Enabled = false;
+            Menu_RestoreBackup.Enabled = false;
+            Menu_Shuffler.Enabled = false;
+            Menu_RomFS.Enabled = false;
+            Menu_ExeFS.Enabled = false;
+            Menu_CRO.Enabled = false;
+            Menu_Trimmed3DS.Enabled = false;
+            Menu_3DS.Enabled = false;
+            Menu_CIA.Enabled = false;
+            Menu_Patch.Enabled = false;
+            Menu_GARCs.Enabled = false;
+
+            L_Game.Text = Strings.Main_Status_NoGame;
+            L_Game.Visible = true;
+            TB_Path.Text = "";
+            UpdateProgramTitle();
+            ResetStatus();
+        }
+
+        // Runs a background game-data operation; a missing/deleted game directory is turned into
+        // a friendly message and a clean unloaded state instead of an unhandled thread exception.
+        private void StartGameThread(Action body)
+        {
+            new Thread(() =>
+            {
+                try
+                {
+                    body();
+                }
+                catch (Exception ex)
+                {
+                    if (GetMissingGameDirectory() != null || IsFileAccessException(ex))
+                    {
+                        HandleGameDataAccessException(ex);
+                    }
+                    else
+                    {
+                        var reason = UnwrapException(ex).Message;
+                        void Report()
+                        {
+                            ResetStatus();
+                            WinFormsUtil.Error(Strings.Program_UnhandledException, reason);
+                        }
+                        if (IsDisposed || Disposing)
+                            return;
+                        if (InvokeRequired)
+                            Invoke((Action)Report);
+                        else
+                            Report();
+                    }
+                }
+            }).Start();
+        }
+
+        // Runs a game-data operation on the current (UI) thread with the same missing-directory recovery.
+        private void RunGameAction(Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex) when (IsFileAccessException(ex))
+            {
+                HandleGameDataAccessException(ex);
+            }
+        }
+
+        private bool EnsureBuildReady()
+        {
+            if (!EnsureRomFS() || !EnsureExeFS())
+                return false;
+
+            if (ExHeaderPath == null || !File.Exists(ExHeaderPath))
+            {
+                var missing = GetMissingGameDirectory();
+                if (missing != null)
+                    HandleMissingGameDirectory(missing);
+                else
+                    WinFormsUtil.Error(Strings.Main_RebuildFilesMissing);
+                return false;
+            }
+            return true;
+        }
+
+        // Entry point for dialogs that read/write game files directly.
+        internal static void HandleGameDataAccessError(Exception ex)
+        {
+            var main = Application.OpenForms.OfType<Main>().FirstOrDefault();
+            if (main == null)
+            {
+                WinFormsUtil.Error(Strings.Main_FileAccessError, ex.Message);
+                return;
+            }
+            if (main.InvokeRequired)
+                main.Invoke((Action)(() => main.HandleGameDataAccessException(ex)));
+            else
+                main.HandleGameDataAccessException(ex);
         }
 
         private void SetInt32SeedToolStripMenuItem_Click(object sender, EventArgs e)

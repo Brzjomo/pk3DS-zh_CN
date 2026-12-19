@@ -57,7 +57,14 @@ namespace pk3DS.WinForms
         private void SaveSMDH()
         {
             Main.SMDH = SMDH;
-            File.WriteAllBytes(Path.Combine(Main.ExeFSPath, "icon.bin"), Main.SMDH.Write());
+            try
+            {
+                File.WriteAllBytes(Path.Combine(Main.ExeFSPath, "icon.bin"), Main.SMDH.Write());
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Main.HandleGameDataAccessError(ex);
+            }
         }
 
         private void OpenFile(string path, bool drop = false)

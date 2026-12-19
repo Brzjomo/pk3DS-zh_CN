@@ -73,6 +73,10 @@ public static class Strings
     public static string Main_DetectCompressedBin    => Get("Main.DetectCompressedBin", "检测到已压缩的bin文件");
     public static string Main_DecompressAndReplace   => Get("Main.DecompressAndReplace", "是否解压缩? 文件将会被替换.");
     public static string Main_CannotLoadRomFS        => Get("Main.CannotLoadRomFS", "无法从 romfs 加载游戏数据。请仔细检查你的 ROM 转储是否正确。");
+    public static string Main_GameDirectoryMissing   => Get("Main.GameDirectoryMissing", "游戏目录已不存在（可能被删除或移动）：");
+    public static string Main_GameDirectoryMissingHint => Get("Main.GameDirectoryMissingHint", "请重新打开游戏目录。");
+    public static string Main_FileAccessError        => Get("Main.FileAccessError", "访问游戏文件时出错：");
+    public static string Main_RebuildFilesMissing    => Get("Main.RebuildFilesMissing", "找不到重建所需的文件，请重新打开游戏目录。");
     public static string Main_ExtractionComplete     => Get("Main.ExtractionComplete", "提取完成!");
     public static string Main_WaitForOperations      => Get("Main.WaitForOperations", "请先等待所有操作完成.");
     public static string Main_RebuildRomFS           => Get("Main.RebuildRomFS", "是否重建 RomFS?");

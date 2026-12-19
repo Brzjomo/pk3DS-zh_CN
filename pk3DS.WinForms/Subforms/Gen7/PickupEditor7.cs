@@ -157,9 +157,16 @@ namespace pk3DS.WinForms
             if (result == null)
                 return;
 
-            g_pickup[0] = result;
-            g_pickup.Save();
-            Close();
+            try
+            {
+                g_pickup[0] = result;
+                g_pickup.Save();
+                Close();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Main.HandleGameDataAccessError(ex);
+            }
         }
 
         private void B_Cancel_Click(object sender, EventArgs e)

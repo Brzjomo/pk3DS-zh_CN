@@ -60,6 +60,18 @@ namespace pk3DS.WinForms
             if (banlist.Contains(garcID))
             { WinFormsUtil.Alert(Strings.Shuffler_GarcPrevented); return; }
 
+            try
+            {
+                ShuffleSelectedGarc(garcID);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Main.HandleGameDataAccessError(ex);
+            }
+        }
+
+        private void ShuffleSelectedGarc(string garcID)
+        {
             var g = GARC.UnpackGARC(garc);
 
             // Build a list of all the files we can relocate.
